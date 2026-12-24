@@ -16,8 +16,8 @@ source inside this repository.
 | Kernel | Linux `v6.12`, source in this repository (`os/kernel/src`, from `torvalds/linux`) | x86_64, monolithic, bootable via EFI stub |
 | C library | musl `1.2.6` | static userspace, no glibc |
 | Core tools | BusyBox `1.36.1` | static, ash shell, ~75 applets |
-| GUI | OmniOS desktop (written from scratch, `os/gui`) | Windows 11-style desktop on the Linux framebuffer: compositing window manager, centred taskbar, Start menu with search, Quick Settings, desktop icons, App Store and bundled apps; anti-aliased TrueType text (Selawik, built from its sources) and twelve painted wallpapers. |
-| Apps | written from scratch (`os/apps`) | a web browser with its own HTML engine; OmniOS programs (OmniScript, `.omx` executables) and OmniOS Code to write them; OmniOS Defender (antivirus); Settings, File Manager, Terminal and more. |
+| GUI | OmniOS desktop (written from scratch, `os/gui`) | Windows 11-style desktop on the Linux framebuffer: a compositing window manager with a **glass** look (frosted, see-through windows, title bars, Start and taskbar), centred taskbar, Start menu with search, Quick Settings, desktop icons, App Store and bundled apps; anti-aliased TrueType text (Selawik, built from its sources) and twelve painted wallpapers. |
+| Apps | written from scratch (`os/apps`) | a web browser with its own HTML engine; **OmniOS apps** (`.omni` files: OmniScript programs with their icon and files, run by the kernel like any program) and OmniOS Code to write them; OmniOS Defender (antivirus); Settings, File Manager, Terminal and more. |
 | Build tools | `bc` (gavinhoward), `musl-gcc`, `pycdlib`, flex+bison | only what the build itself needs |
 
 Everything boots from an **embedded initramfs** built into the kernel, so a
@@ -94,7 +94,7 @@ musl, and lives in `os/`:
 - **`os/lib/`** — `osfb` framebuffer access, `raster` the 2-D software
   rasterizer, `canvas` the 8×8-font text layer, `input`/`devinput` keyboard
   and mouse decoding (evdev, PS/2 and tty), `gfx` the stb_image wrapper,
-  `sha256` (updates, `.omx` seals, Defender's signatures).
+  `sha256` (updates, `.omni` seals, Defender's signatures).
 - **`os/gui/`** — `wm` the window manager/display server with Z-ordering,
   drag/move/resize and close-button chrome; `protocol` a line-based window
   protocol over a UNIX socket; `client` the app-side library that connects
@@ -102,8 +102,9 @@ musl, and lives in `os/`:
   (below), which builds each frame in RAM and copies only
   the changed 16-pixel blocks to the framebuffer, with the mouse cursor as
   a separate sprite; `theme` the drawing toolkit behind the look
-  (generated wallpaper, rounded corners, shadows, frosted glass, gradients
-  and app icons); `font` TrueType text (stb_truetype, glyphs cached per
+  (generated wallpaper, rounded corners, shadows, the glass material and
+  its cache, gradients and app icons); `omnipkg` the reader for `.omni`
+  apps (Start, File Manager, Defender); `font` TrueType text (stb_truetype, glyphs cached per
   size and quarter-pixel position); `scenes` the painted wallpapers;
   `icons` the vector pictograms for every app and Settings page; `catalog` the app catalog behind the Start menu and the App Store;
   `settings` the user's settings file (wallpaper, accent colour, clock,
@@ -125,10 +126,13 @@ musl, and lives in `os/`:
   (Minesweeper), `omnios-2048` and `omnios-tictactoe`. The installed set
   lives in `/var/lib/omnios/installed-apps`. `omnios-update` is OmniOS
   Update (below); it has no window of its own. `omnios-browser` (with its
-  HTML engine `html.c`), `omx` and `omnios-code` (OmniOS programs, with the
-  OmniScript engine `oms.c`) and `omnios-defender` are described below.
+  HTML engine `html.c`), `omni` (`omx.c`) and `omnios-code` (OmniOS apps,
+  with the OmniScript engine `oms.c`) and `omnios-defender` are described
+  below.
 - **`os/examples/`** — OmniScript example programs, installed in
-  `/usr/share/omnios/examples`.
+  `/usr/share/omnios/examples`; Paint, Bouncing Balls and Glass Clock are
+  also built into the `.omni` apps OmniOS comes with
+  (`/usr/share/omnios/apps`).
 
 The GUI model mirrors a real desktop: one display server owns /dev/fb0, and
 every application is a separate process that draws into its window over the
@@ -158,6 +162,28 @@ The desktop follows Windows 11:
 - **Keys**: Windows opens Start; Windows + L locks, + A Quick Settings,
   + N calendar, + I Settings, + E File Manager, + D shows the desktop,
   + S search, + X quick links.
+
+### Glass
+
+Windows, Start, Quick Settings, menus, notifications and the taskbar are
+**glass**: what is behind them — the wallpaper and the windows underneath —
+shows through, blurred (a two-pass box blur), its colours made a little
+richer, with a tint, a fine grain against banding, a sheen along the top
+and a light rim at the edges. Title bars are glass on every window; apps
+can make their whole window glass (`GLASS` in the window protocol), and
+then their see-through pixels show the frosted desktop: Settings, File
+Manager, Terminal (dark glass), Calculator, Clock, Task Manager, Calendar,
+App Store, System Info and About do, and so can OmniOS apps
+(`#! glass: light` or `dark`). Frosting is the costly part, so the
+compositor keeps each window's glass and does it again only when what is
+behind the window has changed (it hashes the backdrop). Settings >
+Personalization > **Transparency effects** turns it all solid.
+
+For apps: colours sent with `OMNI_SEE(rgb, alpha)` (`os/gui/client.h`) are
+see-through in a glass window; `CLEAR`, `FILL`, `RECT` and `GRAD` set
+pixels to the colour, while `RFILL`, text and icons go on top. `BLITA`
+copies pixels with their alpha; `APPICON`/`WICON` give a window its own
+icon for the title bar and the taskbar.
 
 ### Text and wallpapers
 
@@ -196,19 +222,32 @@ BusyBox `wget`, which doesn't check TLS certificates: the address bar's
 lock means encrypted, not verified. `omnios-browser --dump URL` prints a
 page as text.
 
-## OmniOS programs (OmniScript and `.omx`)
+## OmniOS apps (`.omni`)
 
-OmniOS runs its own kind of program, not ELF binaries, `.exe`, `.dmg` or
-`.rpm` files: programs are written in **OmniScript** and built into
-**OmniOS executables** (`.omx`).
+OmniOS runs its own kind of app, not ELF binaries, `.exe`, `.dmg` or `.rpm`
+files: apps are written in **OmniScript** and built into **`.omni`** files.
+One file is the whole app — its name, icon and colour, the program, any
+pictures and files it carries, and a seal — and the kernel runs it like any
+program: `./Paint.omni` in the Terminal, a double-click in File Manager, or
+Start, which lists installed apps with their own icons.
 
 ```
 #! name: Bouncing ball
-#! permissions: files
-let name = input("Your name? ")
-fn greet(who) { return "Hello, " + who + "!" }
-print(greet(name))
-for i in range(3) { print(i) }
+#! icon: ball.png
+#! color: #22c55e
+#! description: A ball that bounces around a glass window
+#! glass: dark
+#! include: ball.png
+window("Bouncing ball", 400, 300)
+let x = 50
+while true {
+    clear()
+    image("ball.png", x, 120, 48, 48)
+    present()
+    x = (x + 3) % 400
+    let e = event(16)
+    if e != nil and e.type == "close" { break }
+}
 ```
 
 - **The language** (`os/apps/oms.c`): numbers, text, lists `[1, 2]`, maps
@@ -218,39 +257,49 @@ for i in range(3) { print(i) }
   `input`, `str`, `num`, `int`, `len`, `push`, `pop`, `insert`, `keys`,
   `values`, `has`, `del`, `join`, `split`, `upper`, `lower`, `trim`,
   `find`, `replace`, `slice`, `sort`, `range`, maths (`sqrt`, `sin`,
-  `floor`, `random`, `randint`, `PI`...), `time`, `clock`, `sleep`, `exit`.
-  It compiles to bytecode for its own virtual machine with a garbage
-  collector.
-- **Windows** need no permission: `window(title, w, h)`, `clear`, `rect`,
-  `box`, `rrect`, `circle`, `line`, `text` (TrueType), `textw`, `image`
-  (PNG/JPEG), `present`, and `event(ms)`, which returns a map such as
-  `{type: "click", x: 10, y: 20}` or `{type: "key", name: "left"}`.
+  `floor`, `random`, `randint`, `PI`...), `time`, `clock`, `date`,
+  `sleep`, `exit`. It compiles to bytecode for its own virtual machine with
+  a garbage collector.
+- **Windows** need no permission: `window(title, w, h)`, `clear`
+  (`clear(color, x, y, w, h)` for an area), `rect`, `box`, `rrect`,
+  `circle`, `line`, `text` (TrueType), `textw`, `image` (PNG/JPEG, from
+  your folders or carried by the app), `present`, and `event(ms)`, which
+  returns a map such as `{type: "click", x: 10, y: 20}` or
+  `{type: "key", name: "left"}`. `rgb(r, g, b, alpha)` makes see-through
+  colours; with `#! glass: light` (or `dark`) the window is glass and
+  `clear()`/`GLASS` is its frosted colour. `resource(name)` reads a file
+  the app carries.
 - **Permissions**: `read`/`write`/`append`/`exists`/`listdir`/`mkdir`/
   `remove` need `#! permissions: files` and only reach your folders, /tmp
   and drives; `fetch(url)` needs `network`; `run(command)` needs `system`.
-  OmniOS asks you once per program.
-- **`.omx` files** hold a magic number (`89 'OMX' 0d 0a 1a 0a`), a manifest
-  (name, icon, version, permissions), the bytecode, and a SHA-256 seal
-  over all of it. `omx` refuses a file whose seal doesn't match, checks
-  the bytecode before it runs, and asks OmniOS Defender first. `ominit`
-  registers the magic number with the kernel (binfmt_misc), so
-  `./game.omx` runs from the Terminal, and a double-click in File Manager
-  runs it.
-- **`omx`**: `omx run FILE` (`.omx` or `.oms`), `omx build SRC.oms`,
-  `omx check SRC.oms`, `omx info FILE.omx`.
+  OmniOS asks you once per app.
+- **The `.omni` format** (`os/gui/omnipkg.h`): a magic number
+  (`89 'OMNI' 0d 0a 1a`), a version, then chunks — `META` (the manifest),
+  `ICON` (a 48×48 picture), `CODE` (the bytecode), `FILE` (files the app
+  carries) and `SEAL`, a SHA-256 over everything before it. The runner
+  refuses an app whose seal doesn't match, checks the bytecode before it
+  runs, and asks OmniOS Defender first. `ominit` registers the magic number
+  with the kernel (binfmt_misc).
+- **`omni`** (also `omx`): `omni run FILE`, `omni build SRC.oms` (makes
+  `SRC.omni`; `--install` also adds it to Start), `omni check SRC.oms`,
+  `omni info FILE.omni`, `omni install FILE.omni` (into `~/Apps`, which
+  Start lists along with OmniOS's own `/usr/share/omnios/apps`),
+  `omni remove NAME`, `omni list`. The older `.omx` executables still run,
+  and `omni build SRC.oms -o NAME.omx` still makes one.
 - **OmniOS Code** (`omnios-code`) is the editor for them: syntax colours,
   line numbers, auto-indent; Run (F5) shows the output and takes input,
-  errors point at their line; Build makes the `.omx`. The examples in
-  `os/examples` are copied to `~/Documents/Examples`.
+  errors point at their line; **Build .omni** makes the app and adds it to
+  Start. The examples in `os/examples` are copied to
+  `~/Documents/Examples`.
 
 ## OmniOS Defender
 
 `omnios-defender` is the antivirus. It finds threats by SHA-256 and by
 byte patterns — the EICAR test file, fork bombs, disk wipers, `rm -rf /`,
-reverse shells, crypto miners — and OmniOS programs whose seal is broken,
+reverse shells, crypto miners — and OmniOS apps whose seal is broken,
 and moves them into quarantine (`/var/lib/omnios/defender/quarantine`,
 locked), from where the app restores or deletes them. Real-time protection
-watches Downloads, Desktop, Documents, the home folder and /tmp, and shows
+watches Downloads, Desktop, Documents, Apps, the home folder and /tmp, and shows
 an alert when it blocks something. The definitions are built in and update
 every day from the latest release's `omnios-defs.txt`
 (`tools/defender/omnios-defs.txt`). From the Terminal:
