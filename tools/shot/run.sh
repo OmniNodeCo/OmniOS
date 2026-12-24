@@ -22,7 +22,7 @@ $CC -std=c99 -Os -D_GNU_SOURCE -I "$ROOT/os/lib" -I "$ROOT/os/gui" \
     -I "$ROOT/os/kernel" -o "$OUT/shot" "$ROOT/tools/shot/shot.c" \
     "$ROOT"/os/gui/wm.c "$ROOT"/os/gui/protocol.c "$ROOT"/os/gui/catalog.c \
     "$ROOT"/os/gui/theme.c "$ROOT"/os/gui/icons.c "$ROOT"/os/gui/font.c "$ROOT"/os/gui/scenes.c \
-    "$ROOT"/os/gui/settings.c \
+    "$ROOT"/os/gui/settings.c "$ROOT"/os/gui/omnipkg.c \
     "$ROOT"/os/gui/account.c "$ROOT"/os/gui/updstat.c "$ROOT"/os/gui/netinfo.c \
     "$ROOT"/os/lib/raster.c "$ROOT"/os/lib/canvas.c "$ROOT"/os/lib/osfb.c \
     "$ROOT"/os/lib/input.c "$ROOT"/os/lib/devinput.c "$ROOT"/os/lib/gfx.c \

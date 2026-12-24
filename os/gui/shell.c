@@ -27,6 +27,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <poll.h>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -46,6 +47,7 @@
 #include "account.h"
 #include "updstat.h"
 #include "netinfo.h"
+#include "omnipkg.h"
 #include "wm.h"
 
 /* ------------------------------------------------------------------ */
@@ -186,7 +188,8 @@ static unsigned char g_pin_ok[TB_PINS];      /* in this image           */
 /* Start menu: the installed apps from the catalog (catalog.c), rebuilt
  * each time the menu opens so the App Store's changes show straight
  * away; and what the search box finds. */
-static const struct omni_app_info *g_menu_app[OMNI_CATALOG_MAX];
+#define OMNI_APPS_MAX 32        /* installed .omni apps Start shows       */
+static const struct omni_app_info *g_menu_app[OMNI_CATALOG_MAX + OMNI_APPS_MAX];
 static int g_menu_n;
 static unsigned char g_installed[OMNI_CATALOG_MAX];
 
@@ -197,8 +200,9 @@ struct sm_result {
     const char *path, *arg;     /* what opens it                         */
     char icon;
     uint32_t color;
+    const uint32_t *px;         /* an .omni app's own picture, or NULL   */
 };
-#define SM_RES_MAX (OMNI_CATALOG_MAX + 16)
+#define SM_RES_MAX (OMNI_CATALOG_MAX + OMNI_APPS_MAX + 16)
 static struct sm_result g_res[SM_RES_MAX];
 static int g_res_n;
 
@@ -211,6 +215,8 @@ static const struct {
     { "Network & internet", "network internet ethernet ip address dns online", "network", 'w' },
     { "Background",         "wallpaper background desktop picture", "personalization", 'p' },
     { "Colors",             "accent color colour theme", "personalization", 'p' },
+    { "Transparency effects", "transparency glass transparent blur acrylic mica effects",
+      "personalization", 'p' },
     { "Taskbar",            "taskbar alignment left center centre desktop icons", "personalization", 'p' },
     { "Password",           "password account sign-in login user", "accounts", 'u' },
     { "Lock screen",        "lock screen sign-in login", "accounts", 'k' },
@@ -218,6 +224,78 @@ static const struct {
     { "Display",            "display screen resolution system memory processor about", "system", 'm' },
     { "Installed apps",     "apps installed programs uninstall remove", "apps", 'a' },
 };
+
+/* the .omni apps installed: the user's Apps folder, then OmniOS's own */
+static struct {
+    struct omni_app_info info;
+    struct omni_pkg_info pkg;
+    char path[512];
+} g_omni[OMNI_APPS_MAX];
+static int g_omni_n;
+
+static void omni_apps_scan(void)
+{
+    char user[512];
+    const char *dirs[2];
+    int k, i;
+
+    for (i = 0; i < g_omni_n; i++)
+        omni_pkg_free(&g_omni[i].pkg);
+    g_omni_n = 0;
+    omni_pkg_user_dir(user, sizeof(user));
+    dirs[0] = user;
+    dirs[1] = OMNI_PKG_SYS_DIR;
+    for (k = 0; k < 2; k++) {
+        DIR *d = opendir(dirs[k]);
+        struct dirent *de;
+        if (!d)
+            continue;
+        while ((de = readdir(d)) != NULL && g_omni_n < OMNI_APPS_MAX) {
+            size_t l = strlen(de->d_name);
+            struct omni_app_info *a = &g_omni[g_omni_n].info;
+            struct omni_pkg_info *pk = &g_omni[g_omni_n].pkg;
+            int dup = 0;
+            if (l < 6 || strcmp(de->d_name + l - 5, ".omni") != 0)
+                continue;
+            snprintf(g_omni[g_omni_n].path, sizeof(g_omni[0].path), "%s/%s", dirs[k],
+                     de->d_name);
+            if (omni_pkg_read_info(g_omni[g_omni_n].path, pk) != 0)
+                continue;
+            for (i = 0; i < g_omni_n && !dup; i++)      /* yours wins */
+                dup = strcasecmp(g_omni[i].pkg.name, pk->name) == 0;
+            if (dup) {
+                omni_pkg_free(pk);
+                continue;
+            }
+            memset(a, 0, sizeof(*a));
+            a->id = g_omni[g_omni_n].path;
+            a->name = pk->name;
+            a->path = "/usr/bin/omx";
+            a->arg = g_omni[g_omni_n].path;
+            a->category = pk->category[0] ? pk->category : "OmniOS app";
+            a->summary = pk->description;
+            a->color = pk->rgb ? pk->rgb : 0x6366f1;
+            a->glyph = pk->glyph;
+            a->icon_px = pk->icon_px;
+            g_omni_n++;
+        }
+        closedir(d);
+    }
+    {                                   /* Start lists them by name */
+        int idx[OMNI_APPS_MAX], j, t;
+        for (i = 0; i < g_omni_n; i++)
+            idx[i] = i;
+        for (i = 1; i < g_omni_n; i++)
+            for (j = i; j > 0 && strcasecmp(g_omni[idx[j - 1]].info.name,
+                                            g_omni[idx[j]].info.name) > 0; j--) {
+                t = idx[j];
+                idx[j] = idx[j - 1];
+                idx[j - 1] = t;
+            }
+        for (i = 0; i < g_omni_n; i++)
+            g_menu_app[OMNI_CATALOG_MAX + i] = &g_omni[idx[i]].info;
+    }
+}
 
 static void menu_reload(void)
 {
@@ -230,6 +308,9 @@ static void menu_reload(void)
             continue;               /* not installed, or not in this image */
         g_menu_app[g_menu_n++] = &omni_catalog[i];
     }
+    omni_apps_scan();               /* then the .omni apps, by name */
+    for (i = 0; i < g_omni_n; i++)
+        g_menu_app[g_menu_n++] = g_menu_app[OMNI_CATALOG_MAX + i];
 }
 
 /* case-insensitive "needle occurs in hay" */
@@ -242,12 +323,13 @@ static int contains(const char *hay, const char *needle)
     return n == 0;
 }
 
-static void add_result(int kind, const char *label, const char *sub,
-                       const char *path, const char *arg, char icon, uint32_t color)
+static struct sm_result *add_result(int kind, const char *label, const char *sub,
+                                     const char *path, const char *arg, char icon,
+                                     uint32_t color)
 {
     struct sm_result *r;
     if (g_res_n >= SM_RES_MAX)
-        return;
+        return NULL;
     r = &g_res[g_res_n++];
     r->kind = kind;
     r->label = label;
@@ -256,6 +338,8 @@ static void add_result(int kind, const char *label, const char *sub,
     r->arg = arg;
     r->icon = icon;
     r->color = color;
+    r->px = NULL;
+    return r;
 }
 
 /* the pinned grid (nothing typed) or the search results: installed apps,
@@ -267,8 +351,13 @@ static void sm_refresh(void)
     g_res_n = 0;
     for (i = 0; i < g_menu_n; i++) {
         const struct omni_app_info *a = g_menu_app[i];
-        if (!g_query[0] || contains(a->name, g_query) || contains(a->category, g_query))
-            add_result(RES_APP, a->name, "App", a->path, NULL, a->glyph, a->color);
+        if (!g_query[0] || contains(a->name, g_query) || contains(a->category, g_query) ||
+            (a->arg && a->summary && contains(a->summary, g_query))) {
+            struct sm_result *r = add_result(RES_APP, a->name, a->arg ? "OmniOS app" : "App",
+                                             a->path, a->arg, a->glyph, a->color);
+            if (r)
+                r->px = a->icon_px;
+        }
     }
     if (!g_query[0])
         return;
@@ -282,6 +371,15 @@ static void sm_refresh(void)
             add_result(RES_STORE, a->name, "App Store", "/usr/bin/omnios-store", NULL,
                        a->glyph, a->color);
     }
+}
+
+/* the catalog app a window belongs to; an .omni app's windows (they
+ * have their own icon) belong to no catalog app, whatever their title */
+static const struct omni_app_info *win_app(const struct omni_win *w)
+{
+    if (w->icon_glyph || w->icon_px)
+        return NULL;
+    return omni_app_for_title(w->title);
 }
 
 /* icon for a window title (wm hook; also used by the taskbar) */
@@ -576,13 +674,43 @@ static void draw_x(struct raster *r, int cx, int cy, int s, uint32_t rgb)
     }
 }
 
-/* flyout: frosted, tinted glass with a soft shadow and a light rim */
+/* The shell's glass: Start, Quick Settings, the calendar, menus and
+ * notifications are dark smoked glass over whatever is behind them (the
+ * colours come through richer, like light through glass), the taskbar a
+ * clearer pane of the same. Without transparency effects, solid. */
+static const struct th_glass g_fly_glass = { TH_PANEL, 168, 22, 470, 3, 20 };
+static const struct th_glass g_pop_glass = { 0x1b2030, 196, 18, 440, 3, 14 };
+static const struct th_glass g_bar_glass = { TH_TASKBAR, 138, 22, 480, 3, 12 };
+
+/* glass, frosted again only when what is behind it has changed (one
+ * kept result per place: Start, Quick Settings, the taskbar...) */
+static void shell_glass(struct raster *r, int x, int y, int w, int h, int rad,
+                        const struct th_glass *g)
+{
+    static struct th_glass_cache cache[6];
+    static int next;
+    struct th_glass_cache *c = NULL;
+    int i;
+
+    for (i = 0; i < N_OF(cache) && !c; i++)
+        if (cache[i].px && cache[i].x == (x > 0 ? x : 0) && cache[i].y == (y > 0 ? y : 0))
+            c = &cache[i];
+    if (!c) {
+        c = &cache[next];
+        next = (next + 1) % N_OF(cache);
+    }
+    if (!th_cache_restore(c, r, x, y, w, h, (uint64_t)(uintptr_t)g * 0x9e3779b97f4a7c15ull)) {
+        th_glass(r, x, y, w, h, rad, g);
+        th_cache_store(c, r);
+    }
+}
+
+/* flyout: glass with a soft shadow and a rim catching the light */
 static void fly_panel(struct raster *r, int x, int y, int w, int h)
 {
     th_shadow(r, x, y, w, h, FLY_RAD, 28, 10, 150);
-    th_frost(r, x, y, w, h, FLY_RAD, 14);
-    th_round_rect(r, x, y, w, h, FLY_RAD, 0xffffff, 40);
-    th_round_rect(r, x + 1, y + 1, w - 2, h - 2, FLY_RAD - 1, TH_PANEL, 214);
+    shell_glass(r, x, y, w, h, FLY_RAD, &g_fly_glass);
+    th_glass_rim(r, x, y, w, h, FLY_RAD, 118, 36);
 }
 
 /* a flyout's darker footer band, rows y..bottom-1, inside the rim and
@@ -714,9 +842,8 @@ static void draw_pop(void)
     if (!g_pop.open)
         return;
     th_shadow(r, g_pop.x, g_pop.y, g_pop.w, g_pop.h, 8, 18, 6, 140);
-    th_frost(r, g_pop.x, g_pop.y, g_pop.w, g_pop.h, 8, 12);
-    th_round_rect(r, g_pop.x, g_pop.y, g_pop.w, g_pop.h, 8, 0xffffff, 44);
-    th_round_rect(r, g_pop.x + 1, g_pop.y + 1, g_pop.w - 2, g_pop.h - 2, 7, 0x1b2030, 236);
+    shell_glass(r, g_pop.x, g_pop.y, g_pop.w, g_pop.h, 8, &g_pop_glass);
+    th_glass_rim(r, g_pop.x, g_pop.y, g_pop.w, g_pop.h, 8, 110, 40);
     for (i = 0; i < g_pop.n; i++) {
         const struct pop_item *p = &g_pop.it[i];
         int iy = g_pop.y + 4 + i * POP_ROW;
@@ -831,9 +958,8 @@ static void draw_toast(void)
         return;
     toast_geom(&x, &y, &bx, &lx, &by);
     th_shadow(r, x, y, TOAST_W, TOAST_H, 10, 24, 8, 140);
-    th_frost(r, x, y, TOAST_W, TOAST_H, 10, 14);
-    th_round_rect(r, x, y, TOAST_W, TOAST_H, 10, 0xffffff, 40);
-    th_round_rect(r, x + 1, y + 1, TOAST_W - 2, TOAST_H - 2, 9, TH_PANEL, 224);
+    shell_glass(r, x, y, TOAST_W, TOAST_H, 10, &g_fly_glass);
+    th_glass_rim(r, x, y, TOAST_W, TOAST_H, 10, 118, 36);
 
     th_icon(r, x + 16, y + 13, 18, TH_ACCENT, 'U');
     th_text(r, "OmniOS Update", x + 42, y + 18, TH_TEXT_DIM);
@@ -932,7 +1058,7 @@ static int tb_layout(struct tb_item *it)
         int j;
         if (!w->used)
             continue;
-        a = omni_app_for_title(w->title);
+        a = win_app(w);
         for (j = 0; a && j < n; j++)
             if (it[j].kind == TBI_APP && it[j].app == a)
                 break;
@@ -974,7 +1100,7 @@ static struct omni_win *app_front(const struct omni_app_info *a)
 {
     int i;
     for (i = 0; i < g_wm.nwin; i++)
-        if (omni_app_for_title(g_wm.order[i]->title) == a)
+        if (win_app(g_wm.order[i]) == a)
             return g_wm.order[i];
     return NULL;
 }
@@ -985,7 +1111,7 @@ static struct omni_win *app_next(const struct omni_app_info *a, const struct omn
     int k, start = cur ? (int)(cur - g_wm.wins) : 0;
     for (k = 1; k < OMNI_WM_MAX_WIN; k++) {
         struct omni_win *w = &g_wm.wins[(start + k) % OMNI_WM_MAX_WIN];
-        if (w->used && w != cur && omni_app_for_title(w->title) == a)
+        if (w->used && w != cur && win_app(w) == a)
             return w;
     }
     return NULL;
@@ -1047,9 +1173,8 @@ static void tb_click(const struct tb_item *t)
 
 static void taskbar_glass(struct raster *r, int y)
 {
-    th_frost(r, 0, y, r->w, TASKBAR_H, 0, 12);
-    th_fill_a(r, 0, y, r->w, TASKBAR_H, TH_TASKBAR, 200);
-    th_fill_a(r, 0, y, r->w, 1, 0xffffff, 26);
+    shell_glass(r, 0, y, r->w, TASKBAR_H, 0, &g_bar_glass);
+    th_fill_a(r, 0, y, r->w, 1, 0xffffff, th_glass_on ? 46 : 26);   /* lit edge */
 }
 
 /* does any window (or its shadow) reach under the taskbar? */
@@ -1110,10 +1235,8 @@ static void draw_taskbar(void)
             th_icon(r, cx - 10, cy - 10, 20, 0, 's');
         } else if (t->kind == TBI_APP) {
             th_icon(r, cx - 12, cy - 12, 24, t->app->color, t->app->glyph);
-        } else {
-            char glyph = t->w->title[0] ? t->w->title[0] : '?';
-            uint32_t col = shell_icon_for(t->w->title, &glyph);
-            th_icon(r, cx - 12, cy - 12, 24, col ? col : TH_ACCENT, glyph);
+        } else {                        /* its own icon, or by its title */
+            omni_wm_draw_icon(&g_wm, t->w, r, cx - 12, cy - 12, 24);
         }
         if (t->nwin) {                  /* open: a dash; focused: longer */
             if (t->active)
@@ -1411,7 +1534,10 @@ static void draw_menu(void)
             int ty = g.body_y + (k / g.cols) * SM_TILE_H;
             if (i == g_menu_sel)
                 th_round_rect(r, tx + 3, ty + 2, SM_TILE_W - 6, SM_TILE_H - 4, 6, 0xffffff, 28);
-            th_icon(r, tx + (SM_TILE_W - 36) / 2, ty + 10, 36, g_res[i].color, g_res[i].icon);
+            if (g_res[i].px)                    /* an .omni app's picture */
+                th_pixmap(r, tx + (SM_TILE_W - 36) / 2, ty + 10, 36, g_res[i].px, OMNI_PKG_ICON);
+            else
+                th_icon(r, tx + (SM_TILE_W - 36) / 2, ty + 10, 36, g_res[i].color, g_res[i].icon);
             tile_label(r, g_res[i].label, tx + SM_TILE_W / 2, ty + 54);
         }
         if (g.total_rows > g.rows) {            /* more rows: a scroll bar */
@@ -1446,7 +1572,10 @@ static void draw_menu(void)
             if (i == g_menu_sel)
                 th_round_rect(r, g.x + SM_PAD - 8, ry + 1, g.w - 2 * SM_PAD + 16, SM_ROW_H - 2, 6,
                               0xffffff, 28);
-            th_icon(r, g.x + SM_PAD + 2, ry + 8, 24, res->color, res->icon);
+            if (res->px)
+                th_pixmap(r, g.x + SM_PAD + 2, ry + 8, 24, res->px, OMNI_PKG_ICON);
+            else
+                th_icon(r, g.x + SM_PAD + 2, ry + 8, 24, res->color, res->icon);
             th_text_clip(r, res->label, g.x + SM_PAD + 40, ry + 16, TH_TEXT_LIGHT,
                          g.w - 2 * SM_PAD - 40 - 160);
             th_text(r, res->sub, g.x + g.w - SM_PAD - th_text_width(res->sub), ry + 16,
@@ -2161,7 +2290,7 @@ static void pop_do(int i)
     }
     case ACT_CLOSE_ALL:
         for (k = 0; k < OMNI_WM_MAX_WIN; k++)
-            if (g_wm.wins[k].used && omni_app_for_title(g_wm.wins[k].title) == g_pop.app)
+            if (g_wm.wins[k].used && win_app(&g_wm.wins[k]) == g_pop.app)
                 omni_wm_request_close(&g_wm, &g_wm.wins[k]);
         break;
     default:
@@ -2800,8 +2929,11 @@ static int shell_apply_settings(int force)
     omni_settings_load(&g_set);
     th_accent = omni_accents[g_set.accent % omni_accents_n].rgb;
     omni_settings_apply_tz(&g_set);
-    if (g_wall && g_set.wallpaper != g_set_wall)
-        shell_backdrop();
+    if (g_wall && (g_set.wallpaper != g_set_wall || g_set.transparency != th_glass_on)) {
+        th_glass_on = g_set.transparency;
+        shell_backdrop();                       /* the taskbar's glass too */
+    }
+    th_glass_on = g_set.transparency;
     return 1;
 }
 

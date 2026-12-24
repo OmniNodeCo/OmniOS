@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "font.h"
+#include "theme.h"          /* th_blend */
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
@@ -198,13 +199,10 @@ static int kern(int face, int px, uint32_t a, uint32_t b)
     return k ? (int)lroundf(k * stbtt_ScaleForMappingEmToPixels(f, (float)px) * 64.0f) : 0;
 }
 
+/* th_blend: also right on see-through (glass) pixels, see theme.h */
 static inline uint32_t blend(uint32_t dst, uint32_t src, unsigned a)
 {
-    uint32_t rb, g;
-    if (a >= 255) return src | 0xff000000u;
-    rb = ((src & 0xff00ff) * a + (dst & 0xff00ff) * (255 - a) + 0x800080) >> 8;
-    g  = ((src & 0x00ff00) * a + (dst & 0x00ff00) * (255 - a) + 0x008000) >> 8;
-    return 0xff000000u | (rb & 0xff00ff) | (g & 0x00ff00);
+    return th_blend(dst, src, a);
 }
 
 static void blit(struct raster *r, const struct glyph *g, int x, int y, uint32_t rgb,

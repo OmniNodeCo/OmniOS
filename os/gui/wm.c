@@ -29,9 +29,24 @@
 /* low-level helpers                                                  */
 /* ------------------------------------------------------------------ */
 
+/* Colours are 0xRRGGBB. A top byte T makes one see-through (for glass
+ * windows): its alpha is 255 - T, so plain 0x00RRGGBB stays opaque. */
+static uint32_t to_argb(unsigned long v)
+{
+    return ((uint32_t)(255 - ((v >> 24) & 255)) << 24) | ((uint32_t)v & 0xffffff);
+}
+
 static uint32_t parse_color(const char *s)
 {
-    return (uint32_t)strtoul(s, NULL, 16) | 0xff000000u;
+    return to_argb(strtoul(s, NULL, 16));
+}
+
+/* a -> b by t/255, colour only */
+static uint32_t mix_rgb(uint32_t a, uint32_t b, unsigned t)
+{
+    uint32_t rb = ((b & 0xff00ff) * t + (a & 0xff00ff) * (255 - t) + 0x800080) >> 8;
+    uint32_t g  = ((b & 0x00ff00) * t + (a & 0x00ff00) * (255 - t) + 0x008000) >> 8;
+    return (rb & 0xff00ff) | (g & 0x00ff00);
 }
 
 static int send_line(int fd, const char *line)
@@ -108,18 +123,48 @@ static void corner_origin(const struct omni_win *w, int k, int *ox, int *oy)
     *oy = (k & 2) ? w->y + w->h - WM_RADIUS : w->y;
 }
 
+/* Title bars are glass: what is behind the window, frosted, with a light
+ * (or, for dark apps, a dark) tint; the focused window's is clearer and
+ * has a sheen. Glass windows (GLASS) are glass all over: their
+ * see-through pixels show the frosted desktop, tinted by the app. */
+static const struct th_glass g_title_glass[2][2] = {      /* [dark][active] */
+    { { 0xe8ebf0, 176, 20, 360, 3, 10 }, { 0xf6f8fb, 112, 20, 480, 3, 56 } },
+    { { 0x24272f, 200, 20, 320, 3, 0 },  { 0x191c23, 132, 20, 460, 3, 18 } },
+};
+static const struct th_glass g_body_glass = { 0, 0, 20, 400, 3, 0 };
+static struct th_glass_cache g_glass_cache[OMNI_WM_MAX_WIN];   /* per window */
+#define WM_SOLID_LIGHT 0xf3f4f6     /* glass apps without transparency    */
+#define WM_SOLID_DARK  0x1c1f26
+
+void omni_wm_draw_icon(struct omni_wm *wm, const struct omni_win *w,
+                       struct raster *r, int x, int y, int size)
+{
+    char glyph;
+    uint32_t c;
+    if (w->icon_px) {
+        th_pixmap(r, x, y, size, w->icon_px, OMNI_ICON_PX);
+        return;
+    }
+    if (w->icon_glyph) {
+        th_icon(r, x, y, size, w->icon_rgb ? w->icon_rgb : TH_ACCENT, w->icon_glyph);
+        return;
+    }
+    c = win_icon(wm, w, &glyph);
+    th_icon(r, x, y, size, c, glyph);
+}
+
 static void paint_window(struct omni_wm *wm, struct omni_win *w, int active)
 {
     struct raster *s = &wm->screen;
     const int R = WM_RADIUS, T = OMNI_WM_TITLE_H;
     uint32_t under[4][WM_RADIUS * WM_RADIUS];
-    uint32_t ink = active ? TH_TITLE_TEXT : TH_TITLE_TEXT_2;
+    int dark = w->glass == OMNI_GLASS_DARK, glassy = th_glass_on;
+    uint32_t ink = dark ? (active ? 0xf3f5f9 : 0x9aa3b2)
+                        : (active ? TH_TITLE_TEXT : TH_TITLE_TEXT_2);
     unsigned edge = active ? 64 : 44;           /* outline darkness      */
     int bx_close = w->x + w->w - WM_BTN_W, bx_min = bx_close - WM_BTN_W;
     int hz = hover_zone(wm, w);
     int k, i, j, dy, src_y, src_h;
-    char glyph;
-    uint32_t icon = win_icon(wm, w, &glyph);
 
     /* 1. soft drop shadow, deeper for the active window */
     if (active)
@@ -140,22 +185,52 @@ static void paint_window(struct omni_wm *wm, struct omni_win *w, int active)
             }
     }
 
-    /* 3. title bar: app icon, title, minimize + close caption buttons */
-    th_fill_a(s, w->x, w->y, w->w, T, active ? TH_TITLE_ACTIVE : TH_TITLE_IDLE, 255);
-    th_icon(s, w->x + 10, w->y + (T - 16) / 2, 16, icon, glyph);
+    /* 3. title bar: glass (or solid without transparency effects), the
+     * app icon, the title, minimize + close caption buttons */
+    if (!glassy) {
+        th_fill_a(s, w->x, w->y, w->w, T,
+                  dark ? (active ? 0x202329 : 0x2b2e35)
+                       : (active ? TH_TITLE_ACTIVE : TH_TITLE_IDLE), 255);
+    } else {
+        /* frosted again only when what is behind the window changed */
+        struct th_glass_cache *gc = &g_glass_cache[w - wm->wins];
+        int gh = w->glass ? w->h : T;
+        uint64_t salt = (uint64_t)(w->glass * 4 + active * 2 + dark) * 0x9e3779b97f4a7c15ull;
+        if (!th_cache_restore(gc, s, w->x, w->y, w->w, gh, salt)) {
+            if (w->glass) {
+                struct th_glass t = g_title_glass[dark][active];
+                th_glass(s, w->x, w->y, w->w, w->h, 0, &g_body_glass);   /* all of it */
+                t.blur = 0;                     /* frosted already: tint */
+                t.sat = 256;
+                t.grain = 0;
+                th_glass(s, w->x, w->y, w->w, T, 0, &t);
+            } else {
+                th_glass(s, w->x, w->y, w->w, T, 0, &g_title_glass[0][active]);
+            }
+            th_cache_store(gc, s);
+        }
+    }
+    omni_wm_draw_icon(wm, w, s, w->x + 10, w->y + (T - 16) / 2, 16);
     th_text_clip(s, w->title, w->x + 34, w->y + (T - 8) / 2, ink,
                  bx_min - (w->x + 34) - 6);
-    if (hz == 10)
-        th_fill_a(s, bx_min, w->y, WM_BTN_W, T, TH_CAPTION_HOVER, 255);
+    if (hz == 10) {
+        if (glassy)
+            th_fill_a(s, bx_min, w->y, WM_BTN_W, T, dark ? 0xffffff : 0x000000,
+                      dark ? 30 : 20);
+        else
+            th_fill_a(s, bx_min, w->y, WM_BTN_W, T, dark ? 0x3a3d44 : TH_CAPTION_HOVER, 255);
+    }
     if (hz == 2)
         th_fill_a(s, bx_close, w->y, WM_BTN_W, T, TH_CLOSE_HOVER, 255);
     th_fill_a(s, bx_min + WM_BTN_W / 2 - 5, w->y + T / 2, 11, 1, ink, 255);
     draw_cross(s, bx_close + WM_BTN_W / 2, w->y + T / 2, 5,
                hz == 2 ? 0xffffff : ink);
-    th_fill_a(s, w->x, w->y + T - 1, w->w, 1, 0x000000, 18);   /* separator */
+    if (!w->glass)                              /* glass: one slab */
+        th_fill_a(s, w->x, w->y + T - 1, w->w, 1, 0x000000, 18);
 
     /* 4. client area from the backing store (windows resized larger than
-     * their surface get a neutral fill instead of showing through) */
+     * their surface get a neutral fill instead of showing through);
+     * glass windows' pixels go over the frosted glass by their alpha */
     dy = w->y + T;
     src_y = 0;
     src_h = w->h - T;
@@ -165,22 +240,35 @@ static void paint_window(struct omni_wm *wm, struct omni_win *w, int active)
         dy = 0;
     }
     if (src_h > 0) {
-        raster_blit_clip(s, &w->surface, w->x, dy, 0, src_y, w->w, src_h);
+        uint32_t fill = w->glass ? (dark ? WM_SOLID_DARK : WM_SOLID_LIGHT) : 0xf3f4f6;
+        unsigned fa = (w->glass && glassy) ? 200 : 255;
+        if (w->glass) {
+            if (!glassy)
+                th_fill_a(s, w->x, dy, w->w, src_h, fill, 255);
+            th_compose(s, &w->surface, w->x, dy, 0, src_y, w->w, src_h);
+        } else {
+            raster_blit_clip(s, &w->surface, w->x, dy, 0, src_y, w->w, src_h);
+        }
         if (w->w > w->surface.w)
-            th_fill_a(s, w->x + w->surface.w, dy, w->w - w->surface.w, src_h,
-                      0xf3f4f6, 255);
+            th_fill_a(s, w->x + w->surface.w, dy, w->w - w->surface.w, src_h, fill, fa);
         if (src_y + src_h > w->surface.h) {
             int top = w->surface.h - src_y;
             if (top < 0) top = 0;
-            th_fill_a(s, w->x, dy + top, w->w, src_h - top, 0xf3f4f6, 255);
+            th_fill_a(s, w->x, dy + top, w->w, src_h - top, fill, fa);
         }
     }
 
-    /* 5. hairline outline (straight parts; the arcs are done below) */
+    /* 5. hairline outline (straight parts; the arcs are done below), and
+     * the glass's edge catching the light */
     th_fill_a(s, w->x + R, w->y, w->w - 2 * R, 1, 0x000000, edge);
     th_fill_a(s, w->x + R, w->y + w->h - 1, w->w - 2 * R, 1, 0x000000, edge);
     th_fill_a(s, w->x, w->y + R, 1, w->h - 2 * R, 0x000000, edge);
     th_fill_a(s, w->x + w->w - 1, w->y + R, 1, w->h - 2 * R, 0x000000, edge);
+    if (glassy && w->glass)
+        th_glass_rim(s, w->x + 1, w->y + 1, w->w - 2, w->h - 2, R - 1,
+                     dark ? 76 : 150, dark ? 24 : 44);
+    else if (glassy)
+        th_fill_a(s, w->x + R, w->y + 1, w->w - 2 * R, 1, 0xffffff, active ? 160 : 96);
 
     /* 6. round the corners: outline arc, then blend with what was below */
     for (k = 0; k < 4; k++) {
@@ -277,6 +365,8 @@ void omni_wm_close(struct omni_wm *wm, struct omni_win *w)
         }
     }
     free(w->surface.bits);
+    free(w->icon_px);
+    th_cache_free(&g_glass_cache[w - wm->wins]);
     memset(w, 0, sizeof(*w));
 
     if (wm->active == w)
@@ -646,7 +736,24 @@ static void drop_client(struct omni_wm *wm, int ci)
     cl->rx[0] = '\0';
 }
 
+static int handle_line_inner(struct omni_wm *wm, int ci, const char *line);
+
+/* one protocol line; drawing into a glass window blends with its alpha */
 static int handle_line(struct omni_wm *wm, int ci, const char *line)
+{
+    int r = handle_line_inner(wm, ci, line);
+    th_alpha = 0;
+    return r;
+}
+
+/* a w x h block of pixels in a file under /tmp may be read (BLIT, WICON) */
+static int tmp_pixels_ok(const char *path, int w, int h)
+{
+    return strncmp(path, "/tmp/", 5) == 0 && !strstr(path, "..") &&
+           w > 0 && h > 0 && w <= 8192 && h <= 8192;
+}
+
+static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
 {
     struct proto_msg m;
     struct omni_client *cl = &wm->clients[ci];
@@ -714,6 +821,7 @@ static int handle_line(struct omni_wm *wm, int ci, const char *line)
         send_line(cl->fd, "ERR no window (OPEN first)\n");
         return 0;
     }
+    th_alpha = cl->win->glass != OMNI_GLASS_OFF;
 
     if (strcmp(m.verb, "TITLE") == 0) {
         snprintf(cl->win->title, sizeof(cl->win->title), "%.*s",
@@ -744,8 +852,11 @@ static int handle_line(struct omni_wm *wm, int ci, const char *line)
         if (rad > rw / 2) rad = rw / 2;
         if (rad > rh / 2) rad = rh / 2;
         if (rad < 0) rad = 0;
-        th_round_rect(s, (int)m.num[1], (int)m.num[2], rw, rh, rad,
-                      parse_color(m.text) & 0xffffff, 255);
+        {
+            uint32_t c = parse_color(m.text);           /* see-through: over */
+            th_round_rect(s, (int)m.num[1], (int)m.num[2], rw, rh, rad,
+                          c & 0xffffff, c >> 24);
+        }
         wm->dirty = 1;
     } else if (strcmp(m.verb, "GRAD") == 0) {
         /* GRAD win x y w h c0 c1 vertical: linear gradient (decimal
@@ -755,8 +866,8 @@ static int handle_line(struct omni_wm *wm, int ci, const char *line)
         uint32_t c0, c1;
         if (m.n < 8) { send_line(cl->fd, "ERR GRAD x y w h c0 c1 vertical\n"); return 0; }
         gx = (int)m.num[1]; gy = (int)m.num[2]; gw = (int)m.num[3]; gh = (int)m.num[4];
-        c0 = (uint32_t)m.num[5] & 0xffffff;
-        c1 = (uint32_t)m.num[6] & 0xffffff;
+        c0 = to_argb((unsigned long)m.num[5]);      /* (see-through ok) */
+        c1 = to_argb((unsigned long)m.num[6]);
         vert = m.num[7] != 0;
         span = (vert ? gh : gw) - 1;
         i0 = gx < 0 ? -gx : 0;  i1 = gw < s->w - gx ? gw : s->w - gx;   /* clip */
@@ -766,7 +877,9 @@ static int handle_line(struct omni_wm *wm, int ci, const char *line)
             for (i = i0; i < i1; i++) {
                 int k = vert ? j : i;
                 unsigned t = span > 0 ? (unsigned)((long)k * 255 / span) : 0;
-                row[i] = 0xff000000u | (th_blend(c0, c1, t) & 0xffffff);
+                unsigned a0 = c0 >> 24, a1 = c1 >> 24;
+                uint32_t a = (a0 * (255 - t) + a1 * t + 127) / 255;
+                row[i] = a << 24 | (mix_rgb(c0, c1, t) & 0xffffff);
             }
         }
         wm->dirty = 1;
@@ -831,15 +944,15 @@ static int handle_line(struct omni_wm *wm, int ci, const char *line)
             font_draw_clip(s, m.text, x, y, px, face, fg, bw);
         }
         wm->dirty = 1;
-    } else if (strcmp(m.verb, "BLIT") == 0) {
-        /* BLIT win x y w h path: pixels from a file in /tmp */
+    } else if (strcmp(m.verb, "BLIT") == 0 || strcmp(m.verb, "BLITA") == 0) {
+        /* BLIT win x y w h path: pixels from a file in /tmp, opaque;
+         * BLITA: the same with their alpha (a glass window's picture) */
         struct raster *s = &cl->win->surface;
-        int x, y, bw, bh, fd, j;
+        int x, y, bw, bh, fd, j, keep_a = m.verb[4] == 'A';
         uint32_t *row;
         if (m.n < 5) { send_line(cl->fd, "ERR BLIT x y w h path\n"); return 0; }
         x = (int)m.num[1]; y = (int)m.num[2]; bw = (int)m.num[3]; bh = (int)m.num[4];
-        if (strncmp(m.text, "/tmp/", 5) != 0 || strstr(m.text, "..") ||
-            bw <= 0 || bh <= 0 || bw > 8192 || bh > 8192) {
+        if (!tmp_pixels_ok(m.text, bw, bh)) {
             send_line(cl->fd, "ERR BLIT: bad size or path (must be in /tmp)\n");
             return 0;
         }
@@ -858,6 +971,11 @@ static int handle_line(struct omni_wm *wm, int ci, const char *line)
             if (yy < 0 || yy >= s->h)
                 continue;
             if (x + i1 > s->w) i1 = s->w - x;
+            if (!keep_a) {
+                int i;
+                for (i = i0; i < i1; i++)
+                    row[i] |= 0xff000000u;
+            }
             if (i1 > i0)
                 memcpy(s->bits + (size_t)yy * (size_t)s->stride + (size_t)(x + i0),
                        row + i0, (size_t)(i1 - i0) * sizeof(uint32_t));
@@ -867,6 +985,42 @@ static int handle_line(struct omni_wm *wm, int ci, const char *line)
         if (strncmp(m.text, "/tmp/.omni-blit-", 16) == 0)
             unlink(m.text);                     /* one file per BLIT */
         wm->dirty = 1;
+    } else if (strcmp(m.verb, "GLASS") == 0) {
+        /* GLASS win mode: 0 solid, 1 glass, 2 glass with a dark title */
+        long mode = m.n >= 2 ? m.num[1] : 1;
+        cl->win->glass = mode == OMNI_GLASS_DARK ? OMNI_GLASS_DARK
+                       : mode ? OMNI_GLASS_LIGHT : OMNI_GLASS_OFF;
+        wm->dirty = 1;
+    } else if (strcmp(m.verb, "APPICON") == 0) {
+        /* APPICON win rgb glyph: the app's icon, for the title bar and
+         * the taskbar (an .omni app's, from its manifest) */
+        if (m.n < 3) { send_line(cl->fd, "ERR APPICON rgb glyph\n"); return 0; }
+        cl->win->icon_rgb = (uint32_t)m.num[1] & 0xffffff;
+        cl->win->icon_glyph = (m.num[2] >= 32 && m.num[2] < 127) ? (char)m.num[2] : 0;
+        wm->dirty = 1;
+    } else if (strcmp(m.verb, "WICON") == 0) {
+        /* WICON win path: the app's icon as a 48 x 48 picture (straight
+         * 0xAARRGGBB, like BLITA) in a file under /tmp */
+        const size_t n = (size_t)OMNI_ICON_PX * OMNI_ICON_PX * sizeof(uint32_t);
+        uint32_t *px;
+        int fd;
+        if (!tmp_pixels_ok(m.text, OMNI_ICON_PX, OMNI_ICON_PX)) {
+            send_line(cl->fd, "ERR WICON: the picture must be in /tmp\n");
+            return 0;
+        }
+        fd = open(m.text, O_RDONLY | O_CLOEXEC);
+        px = fd >= 0 ? malloc(n) : NULL;
+        if (px && pread(fd, px, n, 0) == (ssize_t)n) {
+            free(cl->win->icon_px);
+            cl->win->icon_px = px;
+            px = NULL;
+            wm->dirty = 1;
+        }
+        free(px);
+        if (fd >= 0)
+            close(fd);
+        if (strncmp(m.text, "/tmp/.omni-blit-", 16) == 0)
+            unlink(m.text);
     } else if (strcmp(m.verb, "TEXT") == 0) {
         struct raster *s = &cl->win->surface;
         struct canvas cv;
@@ -880,8 +1034,8 @@ static int handle_line(struct omni_wm *wm, int ci, const char *line)
         struct raster *s = &cl->win->surface;
         struct canvas cv;
         if (m.n < 5) { send_line(cl->fd, "ERR TEXTC x y fg bg text\n"); return 0; }
-        canvas_init(&cv, s, (uint32_t)m.num[3] | 0xff000000u,
-                    (uint32_t)m.num[4] | 0xff000000u);
+        canvas_init(&cv, s, to_argb((unsigned long)m.num[3]),
+                    to_argb((unsigned long)m.num[4]));
         cv.linewrap = 0;
         canvas_text(&cv, m.text, (int)m.num[1], (int)m.num[2]);
         wm->dirty = 1;

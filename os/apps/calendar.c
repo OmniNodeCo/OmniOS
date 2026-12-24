@@ -25,7 +25,7 @@
 #define GRID_Y   92
 #define WIN_H    (GRID_Y + 6 * CELL_H + 72 + OMNI_WM_TITLE_H)
 
-#define C_BG     0xffffff
+#define C_BG     OMNI_SEE(0xfbfcfe, 196)   /* glass                  */
 #define C_INK    0x1b1f24
 #define C_DIM    0x9aa3ae
 #define C_WEEK   0x5f6b7a
@@ -152,6 +152,7 @@ int main(void)
         omni_client_close(&conn);
         return 127;
     }
+    omni_client_glass(&conn, OMNI_GLASS_LIGHT);
     h = WIN_H - OMNI_WM_TITLE_H;
     today();
     g_y = g_ty; g_m = g_tm; g_d = g_td;

@@ -25,6 +25,21 @@ void omni_client_close(struct omni_client_conn *c);
 int  omni_client_window(struct omni_client_conn *c, const char *title,
                         int w, int h);
 
+/* Colours are 0xRRGGBB. In a glass window (omni_client_glass) they can
+ * be see-through: OMNI_SEE(rgb, alpha) is rgb at alpha 0..255, and the
+ * frosted desktop behind the window shows through the rest. CLEAR, FILL
+ * and RECT set pixels to the colour; RFILL, text and icons go on top. */
+#define OMNI_SEE(rgb, alpha) \
+    ((uint32_t)(255 - ((alpha) & 255)) << 24 | ((uint32_t)(rgb) & 0xffffff))
+
+/* make the window glass: OMNI_GLASS_LIGHT (light title bar) or
+ * OMNI_GLASS_DARK (dark title bar), OMNI_GLASS_OFF = solid (wm.h) */
+int  omni_client_glass(struct omni_client_conn *c, int mode);
+/* the app's icon for its title bar and taskbar button: a glyph (as
+ * th_icon draws them) on rgb, or a 48 x 48 picture (0xAARRGGBB) */
+int  omni_client_appicon(struct omni_client_conn *c, uint32_t rgb, char glyph);
+int  omni_client_wicon(struct omni_client_conn *c, const uint32_t *px48);
+
 /* drawing primitives (window coordinates, title bar excluded) */
 int  omni_client_clear(struct omni_client_conn *c, uint32_t rgb);
 int  omni_client_fill(struct omni_client_conn *c, int x, int y, int w, int h,
@@ -82,8 +97,11 @@ int  omni_client_textt_box(struct omni_client_conn *c, int x, int y, int w,
 int  omni_client_title(struct omni_client_conn *c, const char *title);
 /* ask for type 5 events (the pointer moved over the window) */
 int  omni_client_want_pointer(struct omni_client_conn *c);
-/* copy w x h pixels (0xAARRGGBB, rows stride apart) into the window */
+/* copy w x h pixels (0xAARRGGBB, rows stride apart) into the window;
+ * blit makes them opaque, blita keeps their alpha (glass windows) */
 int  omni_client_blit(struct omni_client_conn *c, int x, int y, int w, int h,
                       const uint32_t *px, int stride);
+int  omni_client_blita(struct omni_client_conn *c, int x, int y, int w, int h,
+                       const uint32_t *px, int stride);
 
 #endif /* OMNI_OS_GUI_CLIENT_H */

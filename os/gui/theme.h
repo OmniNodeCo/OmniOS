@@ -32,10 +32,20 @@ extern uint32_t th_accent;
 #define TH_TEXT_DIM      0x9aa3b2
 
 /* ---- pixels ---------------------------------------------------------- */
+/* Glass windows have see-through pixels (alpha < 255: the frosted desktop
+ * shows through them). While th_alpha is set, blending onto such a pixel
+ * is a real "over" - the colour goes on top and the pixel becomes more
+ * opaque - instead of treating the pixel as solid. The display server sets
+ * it while it draws into a glass window, and so do apps that draw glass
+ * pictures themselves (omx). Pixels are straight (not premultiplied). */
+extern int th_alpha;
+uint32_t th_blend_over(uint32_t dst, uint32_t src, unsigned a);
+
 static inline uint32_t th_blend(uint32_t dst, uint32_t src, unsigned a)
 {
     uint32_t rb, g;
     if (a >= 255) return src | 0xff000000u;
+    if (th_alpha && (dst >> 24) != 255) return th_blend_over(dst, src, a);
     if (a == 0)   return dst | 0xff000000u;
     rb = ((src & 0xff00ff) * a + (dst & 0xff00ff) * (255 - a) + 0x800080) >> 8;
     g  = ((src & 0x00ff00) * a + (dst & 0x00ff00) * (255 - a) + 0x008000) >> 8;
@@ -72,6 +82,48 @@ void th_frost(struct raster *r, int x, int y, int w, int h, int rad, int blur);
 /* coverage (0..255) of pixel (px, py) of a top-left corner square of a
  * rounded rect with radius rad (mirror the coordinates for the others) */
 unsigned th_corner_cov(int px, int py, int rad);
+
+/* ---- glass ------------------------------------------------------------ */
+/* A glass material: what is behind it, blurred (frosted), its colours made
+ * a little richer (like light through glass), the tint laid over it, a
+ * fine grain (no banding) and a sheen of light along the top. */
+struct th_glass {
+    uint32_t tint;              /* colour of the glass                    */
+    unsigned tint_a;            /* ... its opacity, 0 (clear) .. 255      */
+    int      blur;              /* how frosted: blur radius in px         */
+    int      sat;               /* colour boost, 256 = none, 384 = 1.5x   */
+    int      grain;             /* noise, 0 = none .. 8                   */
+    unsigned sheen;             /* light along the top, 0..255            */
+};
+/* turn the rounded rect into glass (corners outside it stay as they are) */
+void th_glass(struct raster *r, int x, int y, int w, int h, int rad,
+              const struct th_glass *g);
+/* the glass's edge: a fine light rim just inside the rounded rect, bright
+ * along the top (light from above) and fainter down the sides */
+void th_glass_rim(struct raster *r, int x, int y, int w, int h, int rad,
+                  unsigned top, unsigned side);
+/* Frosting is the costly part, so the result can be kept: restore()
+ * hashes what is behind the region now (plus `salt`: how it is drawn);
+ * if it is what was behind last time, it puts the kept glass back and
+ * returns 1. Otherwise it returns 0: draw the glass, then store(). */
+struct th_glass_cache {
+    uint64_t key;
+    int x, y, w, h;
+    uint32_t *px;
+    size_t cap;
+    uint64_t pend_key;
+    int pend_x, pend_y, pend_w, pend_h;
+};
+int  th_cache_restore(struct th_glass_cache *c, struct raster *r, int x, int y, int w, int h,
+                      uint64_t salt);
+void th_cache_store(struct th_glass_cache *c, const struct raster *r);
+void th_cache_free(struct th_glass_cache *c);
+/* window pixels with alpha (glass windows) over what r shows */
+void th_compose(struct raster *dst, const struct raster *src, int dx, int dy,
+                int sx, int sy, int w, int h);
+/* transparency effects (Settings > Personalization > Colors): when off,
+ * glass is drawn solid */
+extern int th_glass_on;
 
 /* ---- text (8x8 font, transparent background) ----------------------- */
 int  th_text(struct raster *r, const char *s, int x, int y, uint32_t rgb);
@@ -113,5 +165,8 @@ void th_letter_icon(struct raster *r, int x, int y, int size, uint32_t rgb,
                     char letter);
 /* the OmniOS logo: a blue-to-violet ring, anti-aliased */
 void th_logo(struct raster *r, int cx, int cy, int radius);
+/* an n x n picture (straight 0xAARRGGBB, e.g. an app's own icon) drawn
+ * at size x size, area-averaged when smaller */
+void th_pixmap(struct raster *r, int x, int y, int size, const uint32_t *px, int n);
 
 #endif /* OMNI_OS_GUI_THEME_H */

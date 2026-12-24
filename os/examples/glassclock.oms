@@ -1,0 +1,69 @@
+#! name: Glass Clock
+#! icon: C
+#! color: #0ea5e9
+#! description: An analog clock on dark glass, with today's date
+#! version: 1.0
+#! glass: dark
+# An analog clock. The window is dark glass ("#! glass: dark"), so the
+# desktop shows through it, frosted; date() gives the local time.
+
+let S = 360
+window("Glass Clock", S, S + 60)
+let cx = S / 2
+let cy = S / 2 + 4
+let R = 150
+
+fn hand(angle, length, width, color) {
+    let a = angle * PI / 180
+    line(cx, cy, cx + sin(a) * length, cy - cos(a) * length, color, width)
+}
+
+fn two(n) {
+    if n < 10 { return "0" + str(n) }
+    return str(n)
+}
+
+fn draw() {
+    let d = date()
+    clear()
+    circle(cx, cy, R + 6, rgb(255, 255, 255, 26))       # the face: a lighter pane
+    circle(cx, cy, R, rgb(10, 14, 22, 120))
+    for i in range(60) {                                # the ticks
+        let a = i * 6 * PI / 180
+        let r0 = R - 10
+        let w = 1.5
+        let c = rgb(255, 255, 255, 120)
+        if i % 5 == 0 {
+            r0 = R - 20
+            w = 3.5
+            c = 0xf1f5f9
+        }
+        line(cx + sin(a) * r0, cy - cos(a) * r0, cx + sin(a) * (R - 6), cy - cos(a) * (R - 6), c, w)
+    }
+    let nums = [[12, 0], [3, 90], [6, 180], [9, 270]]
+    for n in nums {
+        let a = n[1] * PI / 180
+        let t = str(n[0])
+        text(cx + sin(a) * (R - 40) - textw(t, 18, 1) / 2, cy - cos(a) * (R - 40) - 9, t,
+             0xe2e8f0, 18, 1)
+    }
+    let s = d.second
+    let m = d.minute + s / 60
+    let h = d.hour % 12 + m / 60
+    hand(h * 30, R * 0.5, 7, 0xf8fafc)
+    hand(m * 6, R * 0.75, 4.5, 0xf8fafc)
+    hand(s * 6, R * 0.85, 2, 0x38bdf8)
+    circle(cx, cy, 7, 0x38bdf8)
+    circle(cx, cy, 3, 0x0f172a)
+    let t = two(d.hour) + ":" + two(d.minute) + ":" + two(s)
+    text(cx - textw(t, 22, 1) / 2, S + 4, t, 0xf8fafc, 22, 1)
+    let day = d.dayname + ", " + str(d.day) + " " + d.monthname + " " + str(d.year)
+    text(cx - textw(day, 14) / 2, S + 34, day, 0x94a3b8, 14)
+    present()
+}
+
+while true {
+    draw()
+    let e = event(1000 - int(clock()) % 1000)
+    if e != nil and (e.type == "close" or e.name == "escape") { break }
+}

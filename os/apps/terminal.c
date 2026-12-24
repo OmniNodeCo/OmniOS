@@ -42,6 +42,10 @@ static const uint32_t g_pal[16] = {
     0x6e7681, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
 };
 
+/* the default background is dark glass: the frosted desktop shows
+ * through it (cells with their own background colour stay solid) */
+#define TERM_BG OMNI_SEE(0x0c1016, 200)
+
 static struct vt g_vt;          /* ~80 KB: keep it off the stack        */
 
 static long now_ms(void)
@@ -147,7 +151,7 @@ static void cell_colors(const struct vt *t, int r, int x, int cursor,
     if (c->attr & VT_REVERSE) { int tmp = f; f = b; b = tmp; }
     if (cursor)               { int tmp = f; f = b; b = tmp; }
     *fg = g_pal[f & 15];
-    *bg = g_pal[b & 15];
+    *bg = (b & 15) == 0 ? TERM_BG : g_pal[b & 15];
     *ul = (c->attr & VT_UNDERLINE) != 0;
 }
 
@@ -251,7 +255,8 @@ int main(void)
         omni_client_close(&conn);
         return 127;
     }
-    omni_client_clear(&conn, g_pal[0]);
+    omni_client_glass(&conn, OMNI_GLASS_DARK);
+    omni_client_clear(&conn, TERM_BG);
 
     vt_init(&g_vt, cols, rows);
     pid = term_spawn(&master, cols, rows, sh_argv, err, sizeof(err));

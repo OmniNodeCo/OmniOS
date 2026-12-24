@@ -16,7 +16,7 @@
 
 #include "app.h"
 
-#define BG        0xf1f3f7
+#define BG        OMNI_SEE(0xf1f3f7, 168)   /* glass                  */
 #define MARGIN    8
 #define GAP       4
 #define GRID_Y    104
@@ -40,7 +40,8 @@ static const struct key keys[COLS * ROWS] = {
     { "+/-", 'N', 0 }, { "0", '0', 0 }, { ".", '.', 0 },  { "=", '=', 2 },
 };
 
-static const uint32_t face[3]    = { 0xffffff, 0xe6eaf0, 0x2563eb };
+/* keys: frosted white digits, clearer operators, a solid = */
+static const uint32_t face[3]    = { OMNI_SEE(0xffffff, 214), OMNI_SEE(0xffffff, 112), 0x2563eb };
 static const uint32_t pressed[3] = { 0xdde2ea, 0xd2d8e2, 0x1d4ed8 };
 
 static double acc = 0;
@@ -79,6 +80,7 @@ static void draw_key(struct app_win *a, int i, int down)
     int y = GRID_Y + (i / COLS) * (bh + GAP);
     int tw = (int)strlen(k->label) * BIG_CW - 2;    /* last glyph's gap */
 
+    omni_client_fill(&a->t.conn, x, y, bw, bh, BG);     /* (no build-up) */
     omni_client_rfill(&a->t.conn, x, y, bw, bh, 6,
                       down ? pressed[k->kind] : face[k->kind]);
     omni_client_text2(&a->t.conn, x + (bw - tw) / 2, y + (bh - 16) / 2,

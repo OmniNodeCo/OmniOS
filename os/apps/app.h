@@ -15,8 +15,11 @@
 #define OMNI_APP_ROWS 24
 #define OMNI_APP_COLS 78
 
-/* the modern app look */
-#define APP_BG      0xffffff        /* content background               */
+/* the modern app look: glass windows (the frosted desktop shows through
+ * the background), with solid white cards */
+#define APP_GLASS_A 196                         /* background opacity    */
+#define APP_BG      OMNI_SEE(0xfbfcfe, APP_GLASS_A) /* content background */
+#define APP_CARD    0xffffff        /* boxes and cards                  */
 #define APP_INK     0x1f2937        /* text                             */
 #define APP_DIM     0x6b7280        /* secondary text                   */
 #define APP_RULE    0xe5e7eb        /* separators                       */

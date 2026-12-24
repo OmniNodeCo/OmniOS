@@ -27,6 +27,7 @@ static int verb_numc(const char *verb)
         { "ERR",   0 }, { "KEY",   4 }, { "BTN",   5 }, { "BYE",   0 },
         { "RFILL", 6 }, { "TEXT2", 4 }, { "TEXTT", 4 }, { "ICON",  6 },
         { "GRAD",  8 }, { "FTEXT", 8 }, { "BLIT",  5 }, { "PTR",   3 }, { "PTRON", 1 },
+        { "GLASS", 2 }, { "BLITA", 5 }, { "APPICON", 3 }, { "WICON", 1 },
     };
     size_t i;
     for (i = 0; i < sizeof(t) / sizeof(t[0]); i++)

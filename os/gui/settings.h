@@ -23,6 +23,7 @@ struct omni_settings {
     int signin;             /* show the sign-in screen at startup          */
     int taskbar_left;       /* taskbar icons on the left, not centred       */
     int desktop_icons;      /* This PC, Terminal... on the desktop          */
+    int transparency;       /* glass: see-through, frosted windows + panels */
     long pause_until;       /* no automatic updates before this time (0)    */
 };
 

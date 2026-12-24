@@ -15,6 +15,8 @@
 #include "font.h"
 
 uint32_t th_accent = 0x3b82f6;
+int th_alpha;                       /* see theme.h: drawing into glass     */
+int th_glass_on = 1;                /* transparency effects                */
 
 static inline uint32_t *px_at(struct raster *r, int x, int y)
 {
@@ -304,6 +306,360 @@ void th_frost(struct raster *r, int x, int y, int w, int h, int rad, int blur)
     }
 }
 
+/* --- glass ------------------------------------------------------------ */
+
+/* straight-alpha "over": src at alpha a onto a pixel that may itself be
+ * see-through (glass); the colour is weighted by how much each covers */
+uint32_t th_blend_over(uint32_t dst, uint32_t src, unsigned a)
+{
+    unsigned da = dst >> 24, oa, ws;
+    uint32_t rb, g;
+
+    if (a == 0)
+        return dst;
+    oa = a + (da * (255 - a) + 127) / 255;          /* the alpha grows     */
+    ws = (a * 255 + oa / 2) / oa;                   /* src's share of rgb  */
+    if (ws > 255)
+        ws = 255;
+    rb = ((src & 0xff00ff) * ws + (dst & 0xff00ff) * (255 - ws) + 0x800080) >> 8;
+    g  = ((src & 0x00ff00) * ws + (dst & 0x00ff00) * (255 - ws) + 0x008000) >> 8;
+    return (oa << 24) | (rb & 0xff00ff) | (g & 0x00ff00);
+}
+
+/* plain blend for the compositor's own passes (never the alpha mode) */
+static inline uint32_t mix_px(uint32_t dst, uint32_t src, unsigned a)
+{
+    uint32_t rb, g;
+    if (a >= 255) return src | 0xff000000u;
+    if (a == 0)   return dst | 0xff000000u;
+    rb = ((src & 0xff00ff) * a + (dst & 0xff00ff) * (255 - a) + 0x800080) >> 8;
+    g  = ((src & 0x00ff00) * a + (dst & 0x00ff00) * (255 - a) + 0x008000) >> 8;
+    return 0xff000000u | (rb & 0xff00ff) | (g & 0x00ff00);
+}
+
+/* the blur of th_frost on a rect already inside the raster */
+static int frost_rect(struct raster *r, int x, int y, int w, int h, int blur)
+{
+    int j, pass;
+    if (frost_cap < w + 2 * blur + 2) {
+        int cap = w + 2 * blur + 2;
+        uint32_t *t = realloc(frost_tmp, (size_t)cap * sizeof(uint32_t));
+        if (!t)
+            return -1;
+        frost_tmp = t;
+        frost_cap = cap;
+    }
+    for (pass = 0; pass < 2; pass++) {
+        for (j = 0; j < h; j++)
+            blur_row(px_at(r, x, y + j), w, blur, frost_tmp);
+        if (blur_cols(r, x, y, w, h, blur) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* fine, fixed grain: a 64 x 64 tile of noise, -128..127 */
+static signed char g_grain[64 * 64];
+static int g_grain_ok;
+
+static void grain_init(void)
+{
+    uint32_t h = 0x2545f491u;
+    int i;
+    for (i = 0; i < 64 * 64; i++) {
+        h ^= h << 13;                           /* xorshift32 */
+        h ^= h >> 17;
+        h ^= h << 5;
+        g_grain[i] = (signed char)(int)((h >> 8) & 255);
+    }
+    g_grain_ok = 1;
+}
+
+/* clamp to 0..255 by table: v + 768 for v in -768..1279 */
+static unsigned char g_clamp[2048];
+static void clamp_init(void)
+{
+    int i;
+    for (i = 0; i < 2048; i++)
+        g_clamp[i] = (unsigned char)(i < 768 ? 0 : i > 768 + 255 ? 255 : i - 768);
+}
+#define CLAMP8(v) ((int)g_clamp[(v) + 768])
+
+void th_glass(struct raster *r, int x, int y, int w, int h, int rad,
+              const struct th_glass *g)
+{
+    uint32_t save[4][16 * 16];
+    signed char gn[64 * 64];
+    int ox = x, oy = y, ow = w, oh = h, k, i, j;
+    int ta = (int)(g->tint_a > 255 ? 255 : g->tint_a);
+    int ta8 = ta + (ta >> 7), ia8 = 256 - ta8;           /* 0..256 weights */
+    int trw = (int)((g->tint >> 16) & 255) * ta8, tgw = (int)((g->tint >> 8) & 255) * ta8,
+        tbw = (int)(g->tint & 255) * ta8;
+    int sat = g->sat < 0 ? 0 : g->sat > 640 ? 640 : g->sat;
+    int grain = g->grain > 16 ? 16 : g->grain;
+    int sheen_h = oh * 2 / 5 > 0 ? oh * 2 / 5 : 1;
+
+    if (rad > 16) rad = 16;
+    if (rad < 0) rad = 0;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > r->w) w = r->w - x;
+    if (y + h > r->h) h = r->h - y;
+    if (w <= 1 || h <= 1)
+        return;
+
+    for (k = 0; k < 4 && rad; k++) {            /* the corners, unclipped */
+        int cx0 = (k & 1) ? ox + ow - rad : ox, cy0 = (k & 2) ? oy + oh - rad : oy;
+        for (j = 0; j < rad; j++)
+            for (i = 0; i < rad; i++) {
+                int xx = cx0 + i, yy = cy0 + j;
+                save[k][j * rad + i] = (xx >= 0 && yy >= 0 && xx < r->w && yy < r->h)
+                                           ? *px_at(r, xx, yy) : 0;
+            }
+    }
+
+    /* without transparency effects the glass is its tint, solid */
+    if (!th_glass_on) {
+        for (j = 0; j < h; j++) {
+            uint32_t *p = px_at(r, x, y + j);
+            for (i = 0; i < w; i++)
+                p[i] = 0xff000000u | g->tint;
+        }
+        goto corners;
+    }
+    if (g->blur > 0)
+        frost_rect(r, x, y, w, h, g->blur);     /* (no memory: unblurred) */
+
+    if (!g_grain_ok) {
+        grain_init();
+        clamp_init();
+    }
+    if (grain) {
+        for (i = 0; i < 64 * 64; i++)
+            gn[i] = (signed char)(g_grain[i] * grain / 128);
+    }
+    for (j = 0; j < h; j++) {
+        uint32_t *p = px_at(r, x, y + j);
+        const signed char *gr = gn + ((y + j) & 63) * 64;
+        int row = y + j - oy, sh = 0, ish;
+        if (g->sheen && row < sheen_h) {
+            int t = 256 - row * 256 / sheen_h;          /* 256 at the top */
+            sh = (int)g->sheen * t / 256 * t / 256;
+            sh += sh >> 7;
+        }
+        ish = 256 - sh;
+        for (i = 0; i < w; i++) {
+            uint32_t v = p[i];
+            int cr = (int)((v >> 16) & 255), cg = (int)((v >> 8) & 255), cb = (int)(v & 255);
+            if (sat != 256) {                           /* richer colour   */
+                int l = (cr * 77 + cg * 150 + cb * 29) >> 8;
+                cr = CLAMP8(l + (((cr - l) * sat) >> 8));
+                cg = CLAMP8(l + (((cg - l) * sat) >> 8));
+                cb = CLAMP8(l + (((cb - l) * sat) >> 8));
+            }
+            cr = (cr * ia8 + trw) >> 8;                 /* the tint        */
+            cg = (cg * ia8 + tgw) >> 8;
+            cb = (cb * ia8 + tbw) >> 8;
+            if (sh) {                                   /* light on top    */
+                cr = (cr * ish + 255 * sh) >> 8;
+                cg = (cg * ish + 255 * sh) >> 8;
+                cb = (cb * ish + 255 * sh) >> 8;
+            }
+            if (grain) {
+                int n = gr[(x + i) & 63];
+                cr = CLAMP8(cr + n);
+                cg = CLAMP8(cg + n);
+                cb = CLAMP8(cb + n);
+            }
+            p[i] = 0xff000000u | (uint32_t)cr << 16 | (uint32_t)cg << 8 | (uint32_t)cb;
+        }
+    }
+
+corners:
+    /* outside the rounded shape: what was there, blended by coverage */
+    for (k = 0; k < 4 && rad; k++) {
+        int cx0 = (k & 1) ? ox + ow - rad : ox, cy0 = (k & 2) ? oy + oh - rad : oy;
+        for (j = 0; j < rad; j++)
+            for (i = 0; i < rad; i++) {
+                int xx = cx0 + i, yy = cy0 + j;
+                int cx = (k & 1) ? rad - 1 - i : i, cy = (k & 2) ? rad - 1 - j : j;
+                unsigned cov = th_corner_cov(cx, cy, rad);
+                if (cov < 255 && xx >= 0 && yy >= 0 && xx < r->w && yy < r->h) {
+                    uint32_t *p = px_at(r, xx, yy);
+                    *p = mix_px(save[k][j * rad + i], *p, cov);
+                }
+            }
+    }
+}
+
+/* --- glass cache: frost again only when what is behind has changed ---- */
+
+static uint64_t region_hash(const struct raster *r, int x, int y, int w, int h, uint64_t salt)
+{
+    const uint64_t P = 0x100000001b3ull;
+    uint64_t h0 = 0xcbf29ce484222325ull ^ salt, h1 = h0 * 31u, h2 = h0 * 37u, h3 = h0 * 41u;
+    int i, j;
+    for (j = 0; j < h; j++) {
+        const uint32_t *p = r->bits + (size_t)(y + j) * (size_t)r->stride + (size_t)x;
+        for (i = 0; i + 4 <= w; i += 4) {
+            h0 = (h0 ^ p[i]) * P;
+            h1 = (h1 ^ p[i + 1]) * P;
+            h2 = (h2 ^ p[i + 2]) * P;
+            h3 = (h3 ^ p[i + 3]) * P;
+        }
+        for (; i < w; i++)
+            h0 = (h0 ^ p[i]) * P;
+    }
+    return h0 ^ (h1 << 1 | h1 >> 63) ^ (h2 << 2 | h2 >> 62) ^ (h3 << 3 | h3 >> 61);
+}
+
+int th_cache_restore(struct th_glass_cache *c, struct raster *r, int x, int y, int w, int h,
+                     uint64_t salt)
+{
+    uint64_t key;
+    int j;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > r->w) w = r->w - x;
+    if (y + h > r->h) h = r->h - y;
+    c->pend_w = 0;
+    if (w <= 0 || h <= 0)
+        return 1;                                   /* nothing to draw   */
+    salt ^= (uint64_t)(unsigned)x << 48 ^ (uint64_t)(unsigned)y << 32 ^
+            (uint64_t)(unsigned)w << 16 ^ (uint64_t)(unsigned)h ^
+            (uint64_t)(unsigned)th_glass_on << 63;
+    key = region_hash(r, x, y, w, h, salt);
+    if (c->px && c->key == key && c->x == x && c->y == y && c->w == w && c->h == h) {
+        for (j = 0; j < h; j++)
+            memcpy(px_at(r, x, y + j), c->px + (size_t)j * (size_t)w,
+                   (size_t)w * sizeof(uint32_t));
+        return 1;
+    }
+    c->pend_key = key;
+    c->pend_x = x;
+    c->pend_y = y;
+    c->pend_w = w;
+    c->pend_h = h;
+    return 0;
+}
+
+void th_cache_store(struct th_glass_cache *c, const struct raster *r)
+{
+    size_t need = (size_t)c->pend_w * (size_t)c->pend_h;
+    int j;
+    if (c->pend_w <= 0)
+        return;
+    if (c->cap < need) {
+        uint32_t *t = realloc(c->px, need * sizeof(uint32_t));
+        if (!t) {
+            c->key = 0;
+            return;
+        }
+        c->px = t;
+        c->cap = need;
+    }
+    for (j = 0; j < c->pend_h; j++)
+        memcpy(c->px + (size_t)j * (size_t)c->pend_w,
+               r->bits + (size_t)(c->pend_y + j) * (size_t)r->stride + (size_t)c->pend_x,
+               (size_t)c->pend_w * sizeof(uint32_t));
+    c->key = c->pend_key;
+    c->x = c->pend_x;
+    c->y = c->pend_y;
+    c->w = c->pend_w;
+    c->h = c->pend_h;
+    c->pend_w = 0;
+}
+
+void th_cache_free(struct th_glass_cache *c)
+{
+    free(c->px);
+    memset(c, 0, sizeof(*c));
+}
+
+static inline void rim_px(struct raster *r, int x, int y, unsigned a)
+{
+    if (a && x >= 0 && y >= 0 && x < r->w && y < r->h) {
+        uint32_t *p = px_at(r, x, y);
+        *p = mix_px(*p, 0xffffff, a > 255 ? 255 : a);
+    }
+}
+
+/* rim alpha at row j of h: `top` near the top, easing to `side` */
+static unsigned rim_alpha(int j, int h, unsigned top, unsigned side)
+{
+    int span = h * 2 / 5 > 0 ? h * 2 / 5 : 1;
+    int t;
+    if (j >= span)
+        return side;
+    t = 256 - j * 256 / span;
+    return side + (unsigned)(((int)top - (int)side) * t / 256 * t / 256);
+}
+
+void th_glass_rim(struct raster *r, int x, int y, int w, int h, int rad,
+                  unsigned top, unsigned side)
+{
+    int i, j, k;
+    if (w <= 2 || h <= 2)
+        return;
+    if (rad * 2 > w) rad = w / 2;
+    if (rad * 2 > h) rad = h / 2;
+    for (i = rad; i < w - rad; i++) {
+        rim_px(r, x + i, y, top);                   /* along the top    */
+        rim_px(r, x + i, y + h - 1, side / 2);      /* faint at the foot */
+    }
+    for (j = rad; j < h - rad; j++) {
+        unsigned a = rim_alpha(j, h, top * 3 / 4, side);
+        rim_px(r, x, y + j, a);
+        rim_px(r, x + w - 1, y + j, a);
+    }
+    for (k = 0; k < 4 && rad > 0; k++) {             /* the arcs         */
+        int cx0 = (k & 1) ? x + w - rad : x, cy0 = (k & 2) ? y + h - rad : y;
+        for (j = 0; j < rad; j++)
+            for (i = 0; i < rad; i++) {
+                int cx = (k & 1) ? rad - 1 - i : i, cy = (k & 2) ? rad - 1 - j : j;
+                float fx = (float)rad - ((float)cx + 0.5f);
+                float fy = (float)rad - ((float)cy + 0.5f);
+                float d = sqrtf(fx * fx + fy * fy) - ((float)rad - 0.5f);
+                unsigned a;
+                if (d < 0) d = -d;
+                if (d >= 1.0f)
+                    continue;
+                a = (k & 2) ? side / 2
+                            : side + (unsigned)((float)((int)top - (int)side) *
+                                                (1.0f - (float)cy / (float)rad * 0.4f));
+                rim_px(r, cx0 + i, cy0 + j, (unsigned)((1.0f - d) * (float)a));
+            }
+    }
+}
+
+void th_compose(struct raster *dst, const struct raster *src, int dx, int dy,
+                int sx, int sy, int w, int h)
+{
+    int j, i;
+    if (sx < 0) { w += sx; dx -= sx; sx = 0; }
+    if (sy < 0) { h += sy; dy -= sy; sy = 0; }
+    if (sx + w > src->w) w = src->w - sx;
+    if (sy + h > src->h) h = src->h - sy;
+    if (dx < 0) { w += dx; sx -= dx; dx = 0; }
+    if (dy < 0) { h += dy; sy -= dy; dy = 0; }
+    if (dx + w > dst->w) w = dst->w - dx;
+    if (dy + h > dst->h) h = dst->h - dy;
+    if (w <= 0 || h <= 0)
+        return;
+    for (j = 0; j < h; j++) {
+        const uint32_t *s = src->bits + (size_t)(sy + j) * (size_t)src->stride + (size_t)sx;
+        uint32_t *d = px_at(dst, dx, dy + j);
+        for (i = 0; i < w; i++) {
+            uint32_t v = s[i];
+            unsigned a = v >> 24;
+            if (a == 255)
+                d[i] = v;
+            else if (a)
+                d[i] = mix_px(d[i], v, a);
+        }
+    }
+}
+
 static void glyph(struct raster *r, uint32_t ch, int x, int y, uint32_t c)
 {
     const unsigned char *g = omni_glyph8(ch);
@@ -554,6 +910,36 @@ void th_icon(struct raster *r, int x, int y, int size, uint32_t rgb, char letter
 {
     if (!icon_draw(r, x, y, size, letter))
         th_letter_icon(r, x, y, size, rgb, letter);
+}
+
+void th_pixmap(struct raster *r, int x, int y, int size, const uint32_t *px, int n)
+{
+    int ox, oy;
+    if (!px || n <= 0 || size <= 0)
+        return;
+    for (oy = 0; oy < size; oy++) {
+        int sy0 = oy * n / size, sy1 = (oy + 1) * n / size;
+        if (sy1 <= sy0)
+            sy1 = sy0 + 1;
+        for (ox = 0; ox < size; ox++) {
+            int sx0 = ox * n / size, sx1 = (ox + 1) * n / size, sx, sy;
+            unsigned a = 0, cr = 0, cg = 0, cb = 0, cnt = 0;
+            if (sx1 <= sx0)
+                sx1 = sx0 + 1;
+            for (sy = sy0; sy < sy1; sy++)
+                for (sx = sx0; sx < sx1; sx++) {
+                    uint32_t v = px[sy * n + sx];
+                    unsigned va = v >> 24;
+                    a += va;
+                    cr += ((v >> 16) & 255) * va;
+                    cg += ((v >> 8) & 255) * va;
+                    cb += (v & 255) * va;
+                    cnt++;
+                }
+            if (a)
+                th_px(r, x + ox, y + oy, (cr / a) << 16 | (cg / a) << 8 | (cb / a), a / cnt);
+        }
+    }
 }
 
 void th_logo(struct raster *r, int cx, int cy, int radius)

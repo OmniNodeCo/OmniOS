@@ -25,9 +25,11 @@
 #define COLON_W 18
 #define TOP_Y   16
 
-#define C_BG    0x0b1a2e
+/* dark glass; the unlit segments are the same glass, a little bluer
+ * (FILL sets pixels, so this is their final colour) */
+#define C_BG    OMNI_SEE(0x0b1a2e, 176)
 #define C_ON    0x39d0ff
-#define C_OFF   0x132b44
+#define C_OFF   OMNI_SEE(0x12344f, 196)
 #define C_DATE  0x9fb8d0
 
 /* segments a..g as bits 0..6 */
@@ -86,6 +88,7 @@ int main(void)
         omni_client_close(&conn);
         return 127;
     }
+    omni_client_glass(&conn, OMNI_GLASS_DARK);
     omni_client_clear(&conn, C_BG);
     draw_colons(&conn);
 

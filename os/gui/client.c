@@ -117,6 +117,15 @@ int omni_client_window(struct omni_client_conn *c, const char *title,
     }
 }
 
+/* "RRGGBB", or "TTRRGGBB" for a see-through colour (OMNI_SEE) */
+static void hex_color(char *out, size_t n, uint32_t rgb)
+{
+    if (rgb >> 24)
+        snprintf(out, n, "%08x", (unsigned)rgb);
+    else
+        snprintf(out, n, "%06x", (unsigned)(rgb & 0xffffff));
+}
+
 int omni_client_clear(struct omni_client_conn *c, uint32_t rgb)
 {
     char line[OMNI_PROTO_MAX_LINE];
@@ -124,7 +133,7 @@ int omni_client_clear(struct omni_client_conn *c, uint32_t rgb)
     long num[1] = { c->win };
     if (c->fd < 0 || c->win <= 0)
         return -1;
-    snprintf(hexc, sizeof(hexc), "%06x", rgb & 0xffffff);
+    hex_color(hexc, sizeof(hexc), rgb);
     proto_build_text(line, sizeof(line), "CLEAR", 1, num, hexc);
     return proto_send(c->fd, line);
 }
@@ -137,7 +146,7 @@ int omni_client_fill(struct omni_client_conn *c, int x, int y, int w, int h,
     long num[5] = { c->win, x, y, w, h };
     if (c->fd < 0 || c->win <= 0)
         return -1;
-    snprintf(hexc, sizeof(hexc), "%06x", rgb & 0xffffff);
+    hex_color(hexc, sizeof(hexc), rgb);
     proto_build_text(line, sizeof(line), "FILL", 5, num, hexc);
     return proto_send(c->fd, line);
 }
@@ -150,7 +159,7 @@ int omni_client_rect(struct omni_client_conn *c, int x, int y, int w, int h,
     long num[5] = { c->win, x, y, w, h };
     if (c->fd < 0 || c->win <= 0)
         return -1;
-    snprintf(hexc, sizeof(hexc), "%06x", rgb & 0xffffff);
+    hex_color(hexc, sizeof(hexc), rgb);
     proto_build_text(line, sizeof(line), "RECT", 5, num, hexc);
     return proto_send(c->fd, line);
 }
@@ -169,7 +178,7 @@ int omni_client_textc(struct omni_client_conn *c, int x, int y,
                       uint32_t fg, uint32_t bg, const char *s)
 {
     char line[OMNI_PROTO_MAX_LINE];
-    long num[5] = { c->win, x, y, (long)(fg & 0xffffff), (long)(bg & 0xffffff) };
+    long num[5] = { c->win, x, y, (long)fg, (long)bg };   /* (OMNI_SEE ok) */
     if (c->fd < 0 || c->win <= 0)
         return -1;
     proto_build_text(line, sizeof(line), "TEXTC", 5, num, s);
@@ -184,7 +193,7 @@ int omni_client_rfill(struct omni_client_conn *c, int x, int y, int w, int h,
     long num[6] = { c->win, x, y, w, h, radius };
     if (c->fd < 0 || c->win <= 0)
         return -1;
-    snprintf(hexc, sizeof(hexc), "%06x", rgb & 0xffffff);
+    hex_color(hexc, sizeof(hexc), rgb);
     proto_build_text(line, sizeof(line), "RFILL", 6, num, hexc);
     return proto_send(c->fd, line);
 }
@@ -193,8 +202,8 @@ int omni_client_grad(struct omni_client_conn *c, int x, int y, int w, int h,
                      uint32_t from, uint32_t to, int vertical)
 {
     char line[OMNI_PROTO_MAX_LINE];
-    long num[8] = { c->win, x, y, w, h, (long)(from & 0xffffff),
-                    (long)(to & 0xffffff), vertical ? 1 : 0 };
+    long num[8] = { c->win, x, y, w, h, (long)from, (long)to,   /* (OMNI_SEE ok) */
+                    vertical ? 1 : 0 };
     if (c->fd < 0 || c->win <= 0)
         return -1;
     proto_build_text(line, sizeof(line), "GRAD", 8, num, "");
@@ -278,12 +287,12 @@ int omni_client_textt_box(struct omni_client_conn *c, int x, int y, int w, int a
 /* the pixels go through a file in /tmp (memory), one per BLIT: the
  * desktop reads it when it gets to the BLIT line, maybe after more have
  * been sent, and then deletes it */
-int omni_client_blit(struct omni_client_conn *c, int x, int y, int w, int h,
-                     const uint32_t *px, int stride)
+/* pixels go through a file in /tmp (the server deletes it after reading) */
+static int send_pixels(struct omni_client_conn *c, const char *verb, int nnum, long *num,
+                       int w, int h, const uint32_t *px, int stride)
 {
     static unsigned seq;
     char path[64], line[OMNI_PROTO_MAX_LINE];
-    long num[5] = { c->win, x, y, w, h };
     int fd, j;
     if (c->fd < 0 || c->win <= 0 || w <= 0 || h <= 0 || !px)
         return -1;
@@ -295,11 +304,52 @@ int omni_client_blit(struct omni_client_conn *c, int x, int y, int w, int h,
         size_t n = (size_t)w * sizeof(uint32_t);
         if (pwrite(fd, px + (size_t)j * (size_t)stride, n, (off_t)j * (off_t)n) != (ssize_t)n) {
             close(fd);
+            unlink(path);
             return -1;
         }
     }
     close(fd);
-    proto_build_text(line, sizeof(line), "BLIT", 5, num, path);
+    proto_build_text(line, sizeof(line), verb, nnum, num, path);
+    return proto_send(c->fd, line);
+}
+
+int omni_client_blit(struct omni_client_conn *c, int x, int y, int w, int h,
+                     const uint32_t *px, int stride)
+{
+    long num[5] = { c->win, x, y, w, h };
+    return send_pixels(c, "BLIT", 5, num, w, h, px, stride);
+}
+
+int omni_client_blita(struct omni_client_conn *c, int x, int y, int w, int h,
+                      const uint32_t *px, int stride)
+{
+    long num[5] = { c->win, x, y, w, h };
+    return send_pixels(c, "BLITA", 5, num, w, h, px, stride);
+}
+
+int omni_client_wicon(struct omni_client_conn *c, const uint32_t *px48)
+{
+    long num[1] = { c->win };
+    return send_pixels(c, "WICON", 1, num, 48, 48, px48, 48);
+}
+
+int omni_client_glass(struct omni_client_conn *c, int mode)
+{
+    char line[OMNI_PROTO_MAX_LINE];
+    long num[2] = { c->win, mode };
+    if (c->fd < 0 || c->win <= 0)
+        return -1;
+    proto_build_text(line, sizeof(line), "GLASS", 2, num, "");
+    return proto_send(c->fd, line);
+}
+
+int omni_client_appicon(struct omni_client_conn *c, uint32_t rgb, char glyph)
+{
+    char line[OMNI_PROTO_MAX_LINE];
+    long num[3] = { c->win, (long)(rgb & 0xffffff), (long)(unsigned char)glyph };
+    if (c->fd < 0 || c->win <= 0)
+        return -1;
+    proto_build_text(line, sizeof(line), "APPICON", 3, num, "");
     return proto_send(c->fd, line);
 }
 

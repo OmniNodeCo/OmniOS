@@ -76,6 +76,7 @@ void omni_settings_defaults(struct omni_settings *s)
     s->autoupdate = 1;
     s->signin = 1;
     s->desktop_icons = 1;
+    s->transparency = 1;
 }
 
 static int find_name(const char *v, int n, const char *(*name_at)(int))
@@ -121,6 +122,8 @@ int omni_settings_load(struct omni_settings *s)
             s->signin = atoi(v) != 0;
         } else if (strcmp(line, "taskbar") == 0) {
             s->taskbar_left = strcmp(v, "left") == 0;
+        } else if (strcmp(line, "transparency") == 0) {
+            s->transparency = atoi(v) != 0;
         } else if (strcmp(line, "desktopicons") == 0) {
             s->desktop_icons = atoi(v) != 0;
         } else if (strcmp(line, "pause_until") == 0) {
@@ -157,6 +160,7 @@ int omni_settings_save(const struct omni_settings *s)
     fprintf(f, "signin=%d\n", s->signin ? 1 : 0);
     fprintf(f, "taskbar=%s\n", s->taskbar_left ? "left" : "center");
     fprintf(f, "desktopicons=%d\n", s->desktop_icons ? 1 : 0);
+    fprintf(f, "transparency=%d\n", s->transparency ? 1 : 0);
     if (s->pause_until > time(NULL))
         fprintf(f, "pause_until=%ld\n", s->pause_until);
     if (fclose(f) != 0 || rename(tmp, path) != 0) {

@@ -40,7 +40,18 @@ struct omni_win {
     int    client;              /* index into omni_wm.clients, or -1     */
     int    minimized;           /* hidden until restored from the taskbar */
     struct raster surface;      /* backing store                         */
+    int    glass;               /* OMNI_GLASS_*: the app's see-through
+                                 * pixels show the frosted desktop       */
+    uint32_t icon_rgb;          /* the app's own icon (APPICON), 0 = none */
+    char   icon_glyph;
+    uint32_t *icon_px;          /* ... or its picture (WICON), 48 x 48   */
 };
+
+/* window materials (GLASS verb) */
+#define OMNI_GLASS_OFF   0      /* solid window (the default)            */
+#define OMNI_GLASS_LIGHT 1      /* glass, light title bar                */
+#define OMNI_GLASS_DARK  2      /* glass, dark title bar                 */
+#define OMNI_ICON_PX     48     /* WICON pictures are 48 x 48            */
 
 struct omni_client {
     int    fd;                  /* connected socket, -1 = empty          */
@@ -115,5 +126,10 @@ int  omni_wm_key(struct omni_wm *wm, int key, int pressed, char ch);
 /* redraw everything (clears wm->dirty). Input and protocol handling only
  * set wm->dirty; the shell paints once per event-loop pass. */
 void omni_wm_paint(struct omni_wm *wm);
+
+/* a window's icon at size x size: the app's own (APPICON / WICON), else
+ * the icon_for hook's, else its initial */
+void omni_wm_draw_icon(struct omni_wm *wm, const struct omni_win *w,
+                       struct raster *r, int x, int y, int size);
 
 #endif /* OMNI_OS_GUI_WM_H */

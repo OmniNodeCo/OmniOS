@@ -4,9 +4,10 @@
  * OmniOS Defender: antivirus for OmniOS. It looks for known threats by
  * their SHA-256 and by byte patterns (destructive scripts, fork bombs,
  * reverse shells, crypto miners, the EICAR test file), checks the seal of
- * OmniOS programs (.omx), and moves what it finds into quarantine, from
- * where it can be restored or deleted. Real-time protection watches
- * Downloads, Desktop, Documents, the home folder and /tmp, and checks
+ * OmniOS apps (.omni) and programs (.omx), and moves what it finds into
+ * quarantine, from where it can be restored or deleted. Real-time
+ * protection watches Downloads, Desktop, Documents, Apps, the home folder
+ * and /tmp, and checks
  * every file written there. Definitions update from this project's
  * GitHub releases (omnios-defs.txt), like OmniOS itself.
  *
@@ -47,6 +48,7 @@
 #include "../gui/theme.h"
 #include "../gui/wm.h"
 #include "../lib/sha256.h"
+#include "../gui/omnipkg.h"
 
 #define DEF_DIR   "/var/lib/omnios/defender"
 #define MAX_SIG   512
@@ -281,6 +283,24 @@ static const char *check_file(const char *path, char *why, size_t wn)
             return why;
         }
     }
+    /* OmniOS apps (.omni): the seal over everything before it must match */
+    if (omni_pkg_is(b, n)) {
+        struct sha256 s;
+        unsigned char d[32];
+        int ok = n >= 12 + OMNI_PKG_SEAL_LEN &&
+                 !memcmp(b + n - OMNI_PKG_SEAL_LEN, "SEAL", 4);
+        if (ok) {
+            sha_init(&s);
+            sha_update(&s, b, n - OMNI_PKG_SEAL_LEN);
+            sha_final_bin(&s, d);
+            ok = !memcmp(d, b + n - 32, 32);
+        }
+        if (!ok) {
+            snprintf(why, wn, "OMNI.Tampered");
+            free(b);
+            return why;
+        }
+    }
     /* OmniOS programs: the seal must match */
     if (n >= 52 && !memcmp(b, OMX_MAGIC, 8)) {
         struct sha256 s;
@@ -366,7 +386,7 @@ static void scan_path(struct scan *s, const char *path, int depth)
 
 static void quick_paths(const char **out, char bufs[][600], int *n)
 {
-    static const char *const sub[] = { "Downloads", "Desktop", "Documents", NULL };
+    static const char *const sub[] = { "Downloads", "Desktop", "Documents", "Apps", NULL };
     int i;
     *n = 0;
     for (i = 0; sub[i]; i++) {
@@ -586,7 +606,7 @@ out:
 /* ---- real-time protection -------------------------------------------------------------------- */
 static int daemon_main(void)
 {
-    static const char *const sub[] = { "", "/Downloads", "/Desktop", "/Documents", NULL };
+    static const char *const sub[] = { "", "/Downloads", "/Desktop", "/Documents", "/Apps", NULL };
     int fd = inotify_init1(IN_CLOEXEC), i;
     time_t last_update = 0, started = time(NULL);
     char buf[8192] __attribute__((aligned(8)));
@@ -788,7 +808,7 @@ static void draw(void)
         y += 136;
         card(x, y, cw, 96);
         font_draw(&g_r, "Scan", x + 18, y + 14, 15, FONT_BOLD, 0x1f2328);
-        font_draw(&g_r, "Quick: Downloads, Desktop, Documents, /tmp. Full: every file.", x + 18, y + 36, 12,
+        font_draw(&g_r, "Quick: Downloads, Desktop, Documents, Apps. Full: every file.", x + 18, y + 36, 12,
                   FONT_REGULAR, 0x5f6b7a);
         if (busy)
             button(x + 18, y + 56, 110, 30, 3, "Stop scan", 0);

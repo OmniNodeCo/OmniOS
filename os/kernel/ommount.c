@@ -158,15 +158,24 @@ void omni_mount_all(void)
         run_mdev_scan();
     }
 
-    /* OmniOS executables (.omx): the kernel runs them with /usr/bin/omx,
-     * recognised by their first 8 bytes (89 'OMX' 0d 0a 1a 0a), so
-     * ./game.omx starts like any program (binfmt_misc) */
+    /* OmniOS apps (.omni) and the older executables (.omx): the kernel
+     * runs them with the OmniOS runner, recognised by their first 8 bytes
+     * (89 'OMNI' 0d 0a 1a, 89 'OMX' 0d 0a 1a 0a), so ./Paint.omni starts
+     * like any program (binfmt_misc) */
     if (access("/usr/bin/omx", X_OK) == 0) {
+        const char *runner = access("/usr/bin/omni", X_OK) == 0 ? "/usr/bin/omni" : "/usr/bin/omx";
+        char rule[160];
         if (access("/proc/sys/fs/binfmt_misc/register", W_OK) != 0)
             try_mount("binfmt_misc", "/proc/sys/fs/binfmt_misc", "binfmt_misc", 0, NULL);
+        if (access("/proc/sys/fs/binfmt_misc/omni", F_OK) != 0) {
+            snprintf(rule, sizeof(rule), ":omni:M::\\x89OMNI\\x0d\\x0a\\x1a::%s:", runner);
+            write_ctl("/proc/sys/fs/binfmt_misc/register", rule);
+        }
         if (access("/proc/sys/fs/binfmt_misc/omx", F_OK) != 0)
             write_ctl("/proc/sys/fs/binfmt_misc/register",
                       ":omx:M::\\x89OMX\\x0d\\x0a\\x1a\\x0a::/usr/bin/omx:");
+        if (access("/proc/sys/fs/binfmt_misc/omni", F_OK) != 0)
+            omni_log("OmniOS init: WARN couldn't register .omni apps with the kernel\n");
         if (access("/proc/sys/fs/binfmt_misc/omx", F_OK) != 0)
             omni_log("OmniOS init: WARN couldn't register .omx programs with the kernel\n");
     }

@@ -33,8 +33,9 @@
 #define HIST     60
 #define MAXP     512
 
-#define C_BG     0xffffff
+#define C_BG     OMNI_SEE(0xfbfcfe, 196)   /* glass                  */
 #define C_PANEL  0xf6f7f9
+#define C_FOOT   OMNI_SEE(0xf1f3f7, 226)
 #define C_BORDER 0xe3e6eb
 #define C_INK    0x1b1f24
 #define C_DIM    0x5f6b7a
@@ -262,7 +263,7 @@ static void draw(struct omni_client_conn *c)
         snprintf(s, sizeof(s), "%.1f MB", (double)p->rss_kb / 1024.0);
         omni_client_textt(c, 510, y + 7, C_INK, s);
     }
-    omni_client_fill(c, 0, g_h - FOOT_H, WIN_W, FOOT_H, C_PANEL);
+    omni_client_fill(c, 0, g_h - FOOT_H, WIN_W, FOOT_H, C_FOOT);
     omni_client_fill(c, 0, g_h - FOOT_H, WIN_W, 1, C_BORDER);
     omni_client_textt(c, PAD, g_h - FOOT_H + 20, g_msg[0] ? 0xb91c1c : C_DIM,
                       g_msg[0] ? g_msg : "Select a process, then End task (or Delete)");
@@ -301,6 +302,7 @@ int main(void)
         omni_client_close(&conn);
         return 127;
     }
+    omni_client_glass(&conn, OMNI_GLASS_LIGHT);
     g_h = h - OMNI_WM_TITLE_H;
     g_rows = (g_h - LIST_Y - FOOT_H - 4) / ROW_H;
     if (g_rows < 1)

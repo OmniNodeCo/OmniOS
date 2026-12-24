@@ -29,6 +29,9 @@ struct omni_app_info {
     int         preinstalled;   /* installed on a fresh system           */
     uint32_t    color;          /* icon colour (0xRRGGBB)                */
     char        glyph;          /* icon glyph                            */
+    /* installed .omni apps (Start lists them after the catalog's) */
+    const char     *arg;        /* path runs with this argument (the app) */
+    const uint32_t *icon_px;    /* the app's 48 x 48 picture, or NULL    */
 };
 
 extern const struct omni_app_info omni_catalog[];

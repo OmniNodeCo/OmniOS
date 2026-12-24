@@ -5,9 +5,9 @@
  * oms.h and omx.c). An editor with syntax colours, line numbers and
  * auto-indent; Run (F5) starts the program with omx and shows what it
  * prints below (type there when it asks for input); an error points at
- * its line. Build makes an OmniOS executable (.omx) that runs on any
- * OmniOS computer: double-click it in File Manager, or ./name.omx in the
- * Terminal.
+ * its line. Build makes an OmniOS app (.omni) that runs on any OmniOS
+ * computer and puts it in Start: open it from there, double-click it in
+ * File Manager, or ./name.omni in the Terminal.
  *
  * Keys: Ctrl+N new, Ctrl+O open, Ctrl+S save, F5 run, Ctrl+B build, Esc
  * stop / close a dialog. Programs are kept in ~/Documents; the examples
@@ -334,17 +334,23 @@ static void copy_examples(void)
     if (!(d = opendir(EXAMPLES)))
         return;
     while ((de = readdir(d)) != NULL) {
-        char *t;
-        FILE *f;
-        if (!strstr(de->d_name, ".oms"))
-            continue;
+        char buf[8192];
+        size_t l = strlen(de->d_name);
+        ssize_t r;
+        int in, out;
+        if (l < 5 || (strcmp(de->d_name + l - 4, ".oms") && strcmp(de->d_name + l - 4, ".png")))
+            continue;                       /* programs and their pictures */
         snprintf(src, sizeof(src), "%s/%s", EXAMPLES, de->d_name);
         snprintf(dst, sizeof(dst), "%s/%s", dir, de->d_name);
-        if ((t = slurp(src)) && (f = fopen(dst, "wb"))) {
-            fputs(t, f);
-            fclose(f);
+        if ((in = open(src, O_RDONLY | O_CLOEXEC)) < 0)
+            continue;
+        if ((out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) >= 0) {
+            while ((r = read(in, buf, sizeof(buf))) > 0)
+                if (write(out, buf, (size_t)r) != r)
+                    break;
+            close(out);
         }
-        free(t);
+        close(in);
     }
     closedir(d);
 }
@@ -407,7 +413,7 @@ static void find_error_line(const char *s)
     }
 }
 
-static int spawn_omx(const char *cmd, const char *path)
+static int spawn_omx(const char *cmd, const char *path, const char *opt)
 {
     int out[2], in[2];
     pid_t pid;
@@ -423,8 +429,8 @@ static int spawn_omx(const char *cmd, const char *path)
         close(in[1]);
         close(out[0]);
         setenv("OMX_CONSOLE", "0", 1);           /* print comes here, not a window */
-        execl("/usr/bin/omx", "omx", cmd, path, (char *)NULL);
-        execlp("omx", "omx", cmd, path, (char *)NULL);
+        execl("/usr/bin/omx", "omni", cmd, path, opt, (char *)NULL);
+        execlp("omx", "omni", cmd, path, opt, (char *)NULL);
         _exit(127);
     }
     close(in[0]);
@@ -468,7 +474,7 @@ static void run_program(void)
         snprintf(m, sizeof(m), "> Running %s", b ? b + 1 : p);
         out_add(m);
     }
-    if (spawn_omx("run", p) < 0)
+    if (spawn_omx("run", p, NULL) < 0)
         out_add("Couldn't start omx");
     g_focus_out = 1;
 }
@@ -483,8 +489,8 @@ static void build_program(void)
     stop_child();
     save_to(g_path);
     out_add("");
-    out_add("> Building an OmniOS executable (.omx)");
-    if (spawn_omx("build", g_path) < 0)
+    out_add("> Building an OmniOS app (.omni) and adding it to Start");
+    if (spawn_omx("build", g_path, "--install") < 0)
         out_add("Couldn't start omx");
 }
 
@@ -605,7 +611,7 @@ static void draw_code_line(const char *s, int x, int y, int clip)
     }
 }
 
-static const char *const g_btn[] = { "New", "Open", "Save", "Run", "Stop", "Build .omx" };
+static const char *const g_btn[] = { "New", "Open", "Save", "Run", "Stop", "Build .omni" };
 
 static int btn_x(int i, int *w)
 {

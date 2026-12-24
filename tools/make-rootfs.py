@@ -18,8 +18,10 @@ Layout produced:
     /usr/share/udhcpc/default.script   applies a DHCP lease
     /usr/share/fonts/omnios  the interface font (Selawik, os/vendor/fonts)
     /usr/share/omnios/examples  OmniScript examples (os/examples)
-    /usr/bin/omx             runs OmniOS programs (.omx, .oms); the kernel
-                             hands it .omx files (binfmt_misc, ominit)
+    /usr/bin/omni, omx       builds and runs OmniOS apps (.omni; .oms, .omx);
+                             the kernel hands it .omni files (binfmt_misc,
+                             ominit)
+    /usr/share/omnios/apps   the apps that come with OmniOS (.omni, in Start)
     /etc/omnios-update.conf  where OmniOS Update finds new releases
     /etc/passwd, /etc/group, /etc/shadow
     /etc/profile             interactive ash environment (Terminal)
@@ -30,11 +32,15 @@ Everything is deterministic and never requires superuser privileges.
 """
 import os
 import shutil
+import subprocess
 import sys
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 OUT = os.path.abspath(os.environ.get("ROOTFS_OUT", os.path.join(REPO, "build", "rootfs")))
 VERSION = open(os.path.join(REPO, "version.txt")).read().strip()
+
+# OmniOS apps (.omni) that come with the system, built from os/examples
+SAMPLE_APPS = ("paint", "bounce", "glassclock")
 
 # Where the per-stage builders put their install trees.
 BB = os.path.join(REPO, "build", "install", "busybox")
@@ -161,6 +167,9 @@ def main():
             dst = os.path.join(OUT, "usr", "bin", b)
             shutil.copy(s, dst)
             os.chmod(dst, 0o755)
+    # omni: the app runner's name (omx is the same program, the older name)
+    if os.path.exists(os.path.join(OUT, "usr", "bin", "omx")):
+        os.symlink("omx", os.path.join(OUT, "usr", "bin", "omni"))
     # ominit is PID 1: the kernel runs /init, and /sbin/init is where
     # programs look for it. Both are links, so there is one copy.
     if os.path.exists(os.path.join(OS_BIN, "ominit")):
@@ -176,15 +185,31 @@ def main():
     exd = os.path.join(OUT, "usr", "share", "omnios", "examples")
     os.makedirs(exd, exist_ok=True)
     for f in sorted(os.listdir(ex)) if os.path.isdir(ex) else []:
-        if f.endswith(".oms"):
+        if f.endswith(".oms") or f.endswith(".png"):
             shutil.copy(os.path.join(ex, f), os.path.join(exd, f))
+    # ...and the apps that come with OmniOS, built from them into .omni
+    # files with the runner just built (it runs on the build machine too:
+    # a static x86_64 program). Start lists them.
+    appd = os.path.join(OUT, "usr", "share", "omnios", "apps")
+    os.makedirs(appd, exist_ok=True)
+    runner = os.path.join(OS_BIN, "omx")
+    for name in SAMPLE_APPS:
+        src = os.path.join(ex, name + ".oms")
+        if not (os.path.exists(runner) and os.path.exists(src)):
+            continue
+        try:
+            subprocess.run([runner, "build", src, "-o", os.path.join(appd, name + ".omni")],
+                           check=True, stdout=subprocess.DEVNULL, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            print("make-rootfs: WARN: couldn't build the %s app: %s" % (name, e),
+                  file=sys.stderr)
     defs = os.path.join(REPO, "tools", "defender", "omnios-defs.txt")
     dd = os.path.join(OUT, "var", "lib", "omnios", "defender")
     os.makedirs(dd, exist_ok=True)
     os.chmod(dd, 0o700)
     if os.path.exists(defs):
         shutil.copy(defs, os.path.join(dd, "defs.txt"))
-    for d in ("Desktop", "Documents", "Downloads", "Pictures"):
+    for d in ("Desktop", "Documents", "Downloads", "Pictures", "Apps"):
         os.makedirs(os.path.join(OUT, "root", d), exist_ok=True)
 
     # ---- fonts: Selawik (OFL), the interface font (os/gui/font.c) ----------

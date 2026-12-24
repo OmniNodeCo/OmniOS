@@ -670,10 +670,12 @@ class Boot:
         self.result["update_summary"] = "update check: %s; update download (as 2026.1.0): %s" % (
             check_said, dl_said)
 
-        # OmniOS's own programs, Defender and the Browser, in the VM: an
-        # OmniScript program built and run straight as ./t.omx (the kernel
-        # hands .omx to omx: binfmt_misc), the EICAR test file scanned and
-        # dropped into Downloads (real-time protection), a page fetched
+        # OmniOS's own apps, Defender and the Browser, in the VM: an
+        # OmniScript program built into an app and run straight as ./t.omni
+        # (the kernel hands .omni to the runner: binfmt_misc), the older
+        # .omx kind too, the apps OmniOS comes with listed, the EICAR test
+        # file scanned and dropped into Downloads (real-time protection), a
+        # page fetched.
         # the EICAR string is put together from two halves: whole on the
         # command line, it would land in the shell's history file, which
         # real-time protection then (rightly) quarantines. The file for the
@@ -681,8 +683,11 @@ class Boot:
         e1 = r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-"
         e2 = r"ANTIVIRUS-TEST-FILE!$H+H*"
         start = serial.size()
-        serial.send("echo __OMNI_\"APPS\"__; printf 'print(\"omx works\", 6 * 7)\\n' > /tmp/t.oms; "
-                    "omx build /tmp/t.oms; echo build-exit=$?; /tmp/t.omx; echo direct-exit=$?; "
+        serial.send("echo __OMNI_\"APPS\"__; printf 'print(\"omni works\", 6 * 7)\\n' > /tmp/t.oms; "
+                    "omni build /tmp/t.oms; echo build-exit=$?; /tmp/t.omni; echo direct-exit=$?; "
+                    "omni build /tmp/t.oms -o /tmp/t.omx >/dev/null; /tmp/t.omx; echo omx-exit=$?; "
+                    "omni list > /tmp/apps.txt; echo apps: $(grep -c OmniOS /tmp/apps.txt) "
+                    "$(grep -o 'Glass Clock' /tmp/apps.txt); "
                     "e1='" + e1 + "'; e2='" + e2 + "'; mkdir -p /tmp/dtest; "
                     "printf '%s%s' \"$e1\" \"$e2\" > /tmp/dtest/eicar.com; "
                     "omnios-defender --scan /tmp/dtest/eicar.com; echo scan-exit=$?; "
@@ -702,14 +707,18 @@ class Boot:
         if not ended:
             lines.append("(unfinished after 120 s)")
         self.result["apps"] = "\n".join(lines[-20:])
-        prog_ok = "omx works 42" in text and "direct-exit=0" in text
+        prog_ok = ("omni works 42" in text and "direct-exit=0" in text and
+                   "omx-exit=0" in text)
+        apps = re.search(r"apps: (\d+)", text)
+        apps_n = int(apps.group(1)) if apps else 0
         scan_ok = "scan-exit=1" in text and "EICAR" in text
         rt = re.search(r"downloads:(.*)", text)
         rt_ok = bool(rt) and "rt.com" not in rt.group(1) and "/root/Downloads/rt.com" in text
         web = re.search(r"title: (.*)", text)
         self.result["apps_ok"] = prog_ok and scan_ok and rt_ok
-        self.result["apps_summary"] = "programs: %s; Defender: %s, real-time %s; Browser: %s" % (
-            "built and ran ./t.omx" if prog_ok else "FAILED",
+        self.result["apps_summary"] = "apps: %s, %d in Start; Defender: %s, real-time %s; Browser: %s" % (
+            "built and ran ./t.omni (and ./t.omx)" if prog_ok else "FAILED",
+            apps_n,
             "caught EICAR" if scan_ok else "MISSED EICAR",
             "quarantined the download" if rt_ok else "DIDN'T CATCH the download",
             ("page '%s'" % web.group(1).strip()) if web else "no page (network?)")

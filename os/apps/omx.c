@@ -1,28 +1,40 @@
 /*
  * OmniOS — os/apps/omx.c
  *
- * omx: OmniOS's program runner. OmniOS programs are written in OmniScript
- * (.oms, see oms.h) and built into OmniOS executables (.omx): one file
- * with a manifest (name, icon, the permissions it wants), the program as
- * OmniScript bytecode, and a SHA-256 seal over both. They are not ELF,
- * .exe, .dmg or .rpm files: the kernel hands them to this runner, which
- * runs them in the OmniScript virtual machine, so they work the same on
- * every OmniOS computer and can only do what the user allowed.
+ * omni (also installed as omx): OmniOS's app runner. OmniOS programs are
+ * written in OmniScript (.oms, see oms.h) and built into OmniOS apps:
+ * .omni files (the format is in ../gui/omnipkg.h). One file holds the
+ * whole app - its manifest (name, icon, colour, the permissions it
+ * wants), its picture, the program as OmniScript bytecode, any files it
+ * carries, and a SHA-256 seal over all of it. They are not ELF, .exe,
+ * .dmg or .rpm files: the kernel hands them to this runner (binfmt_misc),
+ * which runs them in the OmniScript virtual machine, so they work the
+ * same on every OmniOS computer and can only do what the user allowed.
  *
- *   omx run FILE [ARGS]        run a program (.omx) or source (.oms)
- *   omx build SRC.oms [-o OUT] build an executable (default: SRC.omx)
- *   omx check SRC.oms          compile only, report errors
- *   omx info FILE.omx          show the manifest and check the seal
- *   omx FILE.omx [ARGS]        the same as run (how the kernel calls it:
- *                              ominit registers .omx with binfmt_misc, so
- *                              ./game.omx just works)
+ *   omni run FILE [ARGS]        run an app (.omni, .omx) or source (.oms)
+ *   omni build SRC.oms [-o OUT] build an app (default: SRC.omni)
+ *   omni check SRC.oms          compile only, report errors
+ *   omni info FILE              show the manifest and check the seal
+ *   omni install FILE.omni      put the app in your Apps folder (Start)
+ *   omni remove NAME            take it out again
+ *   omni list                   the apps in Start
+ *   omni FILE [ARGS]            the same as run (how the kernel calls it:
+ *                               ominit registers .omni with binfmt_misc,
+ *                               so ./Paint.omni just works)
+ *
+ * The older .omx executables (one manifest, the bytecode and a seal) still
+ * run, and "-o NAME.omx" still builds one.
  *
  * A program's header comments are its manifest:
  *
  *   #! name: Bouncing ball
- *   #! icon: B
+ *   #! icon: B                  a glyph, or a picture: icon: ball.png
  *   #! color: #22c55e
+ *   #! description: Balls that bounce around a window
+ *   #! version: 1.0
+ *   #! glass: light             a glass window (light or dark)
  *   #! permissions: files, network
+ *   #! include: ball.png, levels.txt     files the app carries
  *
  * Permissions: files (read and write files in your folders), network
  * (download from the internet) and system (run commands). A program has to
@@ -51,6 +63,7 @@
 
 #include "oms.h"
 #include "../gui/client.h"
+#include "../gui/omnipkg.h"
 #include "../gui/font.h"
 #include "../gui/theme.h"
 #include "../gui/wm.h"
@@ -79,14 +92,22 @@
 static const unsigned char OMX_MAGIC[8] = { 0x89, 'O', 'M', 'X', '\r', '\n', 0x1a, '\n' };
 #define OMX_VERSION 1
 
-enum { P_FILES = 1, P_NETWORK = 2, P_SYSTEM = 4 };
+enum { P_FILES = OMNI_PERM_FILES, P_NETWORK = OMNI_PERM_NETWORK, P_SYSTEM = OMNI_PERM_SYSTEM };
 
-struct manifest {
-    char name[96], icon[8], color[16], version[32], author[96], source[128];
-    int  perms;
-};
-
+/* the manifest of the program running (or being built) */
+#define manifest omni_pkg_info
 static struct manifest g_man;
+
+/* what only building needs: the icon picture and the files to carry */
+struct build_opts {
+    char icon_file[PATH_MAX];
+    char include[1024];
+};
+static struct build_opts g_build;
+
+/* the app file, kept while it runs: its FILE chunks are resource() */
+static unsigned char *g_pkg;
+static size_t g_npkg;
 static char g_hash[65];                 /* the program's SHA-256 (permissions) */
 static int  g_granted, g_denied;        /* asked this run                      */
 static char g_home[512];
@@ -148,6 +169,7 @@ static void manifest_from_source(const char *src, const char *file, struct manif
     const char *p = src, *base = strrchr(file, '/');
     int line;
     memset(m, 0, sizeof(*m));
+    memset(&g_build, 0, sizeof(g_build));
     snprintf(m->name, sizeof(m->name), "%s", base ? base + 1 : file);
     {
         char *dot = strrchr(m->name, '.');
@@ -171,10 +193,29 @@ static void manifest_from_source(const char *src, const char *file, struct manif
                 snprintf(key, sizeof(key), "%.*s", (int)kn, k);
                 snprintf(val, sizeof(val), "%.*s", (int)vn, v);
                 if (!strcasecmp(key, "name")) snprintf(m->name, sizeof(m->name), "%s", val);
-                else if (!strcasecmp(key, "icon")) snprintf(m->icon, sizeof(m->icon), "%s", val);
+                else if (!strcasecmp(key, "icon")) {
+                    const char *ext = strrchr(val, '.');
+                    if (ext && (!strcasecmp(ext, ".png") || !strcasecmp(ext, ".jpg") ||
+                                !strcasecmp(ext, ".jpeg") || !strcasecmp(ext, ".gif") ||
+                                !strcasecmp(ext, ".bmp")))
+                        snprintf(g_build.icon_file, sizeof(g_build.icon_file), "%s", val);
+                    else
+                        snprintf(m->icon, sizeof(m->icon), "%s", val);
+                }
                 else if (!strcasecmp(key, "color")) snprintf(m->color, sizeof(m->color), "%s", val);
                 else if (!strcasecmp(key, "version")) snprintf(m->version, sizeof(m->version), "%s", val);
                 else if (!strcasecmp(key, "author")) snprintf(m->author, sizeof(m->author), "%s", val);
+                else if (!strcasecmp(key, "description"))
+                    snprintf(m->description, sizeof(m->description), "%s", val);
+                else if (!strcasecmp(key, "category"))
+                    snprintf(m->category, sizeof(m->category), "%s", val);
+                else if (!strcasecmp(key, "glass")) {
+                    snprintf(m->glass, sizeof(m->glass), "%s",
+                             strcasestr(val, "dark") ? "dark"
+                             : (strcasestr(val, "no") || strcasestr(val, "off")) ? "" : "light");
+                }
+                else if (!strcasecmp(key, "include"))
+                    snprintf(g_build.include, sizeof(g_build.include), "%s", val);
                 else if (!strcasecmp(key, "permissions")) {
                     if (strcasestr(val, "file")) m->perms |= P_FILES;
                     if (strcasestr(val, "net")) m->perms |= P_NETWORK;
@@ -184,6 +225,8 @@ static void manifest_from_source(const char *src, const char *file, struct manif
         }
         p = e ? e + 1 : p + n;
     }
+    m->rgb = omni_pkg_color(m->color);
+    m->glyph = m->icon[0] ? m->icon[0] : (m->name[0] ? m->name[0] : '?');
 }
 
 static void manifest_text(const struct manifest *m, char *out, size_t n)
@@ -195,31 +238,14 @@ static void manifest_text(const struct manifest *m, char *out, size_t n)
             snprintf(perms + strlen(perms), sizeof(perms) - strlen(perms), "%s%s",
                      perms[0] ? "," : "", perm_name(k));
     snprintf(out, n, "name=%s\nicon=%s\ncolor=%s\nversion=%s\nauthor=%s\npermissions=%s\n"
-             "source=%s\n", m->name, m->icon, m->color, m->version, m->author, perms, m->source);
+             "source=%s\ndescription=%s\nglass=%s\ncategory=%s\n", m->name, m->icon, m->color,
+             m->version, m->author, perms, m->source, m->description, m->glass, m->category);
 }
 
 static void manifest_parse(const char *t, size_t n, struct manifest *m)
 {
-    char buf[2048], *line, *save = NULL;
     memset(m, 0, sizeof(*m));
-    snprintf(buf, sizeof(buf), "%.*s", (int)(n < sizeof(buf) - 1 ? n : sizeof(buf) - 1), t);
-    for (line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        char *eq = strchr(line, '=');
-        if (!eq)
-            continue;
-        *eq++ = '\0';
-        if (!strcmp(line, "name")) snprintf(m->name, sizeof(m->name), "%s", eq);
-        else if (!strcmp(line, "icon")) snprintf(m->icon, sizeof(m->icon), "%s", eq);
-        else if (!strcmp(line, "color")) snprintf(m->color, sizeof(m->color), "%s", eq);
-        else if (!strcmp(line, "version")) snprintf(m->version, sizeof(m->version), "%s", eq);
-        else if (!strcmp(line, "author")) snprintf(m->author, sizeof(m->author), "%s", eq);
-        else if (!strcmp(line, "source")) snprintf(m->source, sizeof(m->source), "%s", eq);
-        else if (!strcmp(line, "permissions")) {
-            if (strstr(eq, "files")) m->perms |= P_FILES;
-            if (strstr(eq, "network")) m->perms |= P_NETWORK;
-            if (strstr(eq, "system")) m->perms |= P_SYSTEM;
-        }
-    }
+    omni_pkg_manifest(t, n, m);
 }
 
 static void put32(unsigned char *p, uint32_t v)
@@ -271,6 +297,105 @@ static int omx_parse(const unsigned char *b, size_t n, struct manifest *m,
     return 0;
 }
 
+/* an .omni app in memory: checks magic, the chunks and the seal */
+static int omni_parse(const unsigned char *b, size_t n, struct manifest *m,
+                      const unsigned char **code, size_t *ncode, char *why, size_t wn)
+{
+    const unsigned char *d;
+    uint32_t len;
+    struct sha256 s;
+    unsigned char digest[32];
+    size_t off = 12;
+
+    if (n < 12 + OMNI_PKG_SEAL_LEN || !omni_pkg_is(b, n)) {
+        snprintf(why, wn, "this isn't an OmniOS app");
+        return -1;
+    }
+    if (get32(b + 8) != OMNI_PKG_VERSION) {
+        snprintf(why, wn, "it was made for a newer OmniOS (format %u)", get32(b + 8));
+        return -1;
+    }
+    while (off + 8 <= n) {                          /* the chunks fit exactly */
+        uint32_t l = get32(b + off + 4);
+        if (l > n - off - 8)
+            break;
+        off += 8 + (size_t)l;
+    }
+    if (off != n || memcmp(b + n - OMNI_PKG_SEAL_LEN, "SEAL", 4) != 0 ||
+        get32(b + n - OMNI_PKG_SEAL_LEN + 4) != 32) {
+        snprintf(why, wn, "it is damaged (cut short, or no seal)");
+        return -1;
+    }
+    sha_init(&s);
+    sha_update(&s, b, n - OMNI_PKG_SEAL_LEN);
+    sha_final_bin(&s, digest);
+    if (memcmp(digest, b + n - 32, 32) != 0) {
+        snprintf(why, wn, "it was changed or damaged after it was built (its seal doesn't match)");
+        return -1;
+    }
+    if (omni_pkg_chunk(b, n, "META", 0, &d, &len) != 0) {
+        snprintf(why, wn, "it has no manifest");
+        return -1;
+    }
+    memset(m, 0, sizeof(*m));
+    omni_pkg_manifest((const char *)d, len, m);
+    if (omni_pkg_chunk(b, n, "CODE", 0, &d, &len) != 0) {
+        snprintf(why, wn, "it has no program in it");
+        return -1;
+    }
+    *code = d;
+    *ncode = len;
+    return 0;
+}
+
+/* a file the running app carries (a FILE chunk): its bytes, or NULL */
+static const unsigned char *pkg_file(const char *name, uint32_t *len)
+{
+    const unsigned char *d;
+    uint32_t l;
+    int k;
+    if (!g_pkg || !name)
+        return NULL;
+    for (k = 0; omni_pkg_chunk(g_pkg, g_npkg, "FILE", k, &d, &l) == 0; k++) {
+        uint32_t nl;
+        if (l < 2)
+            continue;
+        nl = (uint32_t)d[0] << 8 | d[1];
+        if (nl + 2 <= l && strlen(name) == nl && memcmp(d + 2, name, nl) == 0) {
+            *len = l - 2 - nl;
+            return d + 2 + nl;
+        }
+    }
+    return NULL;
+}
+
+/* the 48 x 48 picture of the running app (ICON), or NULL */
+static uint32_t g_icon_px[OMNI_PKG_ICON * OMNI_PKG_ICON];
+static int g_has_icon;
+
+static void pkg_icon_load(void)
+{
+    const unsigned char *d;
+    uint32_t len, i;
+    g_has_icon = 0;
+    if (!g_pkg || omni_pkg_chunk(g_pkg, g_npkg, "ICON", 0, &d, &len) != 0 ||
+        len != OMNI_PKG_ICON * OMNI_PKG_ICON * 4)
+        return;
+    for (i = 0; i < len / 4; i++)
+        g_icon_px[i] = (uint32_t)d[i * 4 + 3] << 24 | (uint32_t)d[i * 4] << 16 |
+                       (uint32_t)d[i * 4 + 1] << 8 | d[i * 4 + 2];
+    g_has_icon = 1;
+}
+
+/* a window of the running program shows its icon (title bar, taskbar) */
+static void win_icon(struct omni_client_conn *c)
+{
+    if (g_has_icon)
+        omni_client_wicon(c, g_icon_px);
+    else if (g_man.glyph)
+        omni_client_appicon(c, g_man.rgb, g_man.glyph);
+}
+
 /* ---- the console window (programs started from the desktop) ----------------------- */
 #define CON_W     720
 #define CON_H     440
@@ -293,7 +418,7 @@ static void con_draw(void)
     int rows = (CON_H - 20) / 18, first, i, y;
     if (!g_con.open)
         return;
-    raster_fill(&g_con.r, 0, 0, CON_W, CON_H, 0xff0c0f14);
+    raster_fill(&g_con.r, 0, 0, CON_W, CON_H, 0xd80c0f14);     /* dark glass */
     first = g_con.nline + 1 > rows ? g_con.nline + 1 - rows : 0;
     for (i = first, y = 10; i <= g_con.nline; i++, y += 18) {
         char tmp[1600];
@@ -320,7 +445,7 @@ static void con_draw(void)
             }
         }
     }
-    omni_client_blit(&g_con.c, 0, 0, CON_W, CON_H, g_con.px, CON_W);
+    omni_client_blita(&g_con.c, 0, 0, CON_W, CON_H, g_con.px, CON_W);
 }
 
 static int con_open(void)
@@ -338,6 +463,8 @@ static int con_open(void)
         return 0;
     }
     raster_init(&g_con.r, g_con.px, CON_W, CON_H, CON_W);
+    omni_client_glass(&g_con.c, OMNI_GLASS_DARK);
+    win_icon(&g_con.c);
     g_con.open = 1;
     return 1;
 }
@@ -800,9 +927,23 @@ static int n_run(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
 static struct {
     struct omni_client_conn c;
     int open, closed, told, dirty, w, h;    /* told: the close was delivered */
+    int glass;                              /* OMNI_GLASS_* (the manifest)   */
     uint32_t *px;
     struct raster r;
 } g_win;
+
+/* a glass window's background: what clear() with no colour gives */
+#define GLASS_LIGHT_BG 0xc4fbfcfeu          /* 0xAARRGGBB                    */
+#define GLASS_DARK_BG  0xb4101318u
+
+/* show the window: its pixels with their alpha if it is glass */
+static void win_show(void)
+{
+    if (g_win.glass)
+        omni_client_blita(&g_win.c, 0, 0, g_win.w, g_win.h, g_win.px, g_win.w);
+    else
+        omni_client_blit(&g_win.c, 0, 0, g_win.w, g_win.h, g_win.px, g_win.w);
+}
 
 struct img_cache { char path[PATH_MAX]; int w, h; uint32_t *px; };
 static struct img_cache g_img[16];
@@ -849,25 +990,50 @@ static int n_window(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
     if (omni_client_window(&g_win.c, title, (int)w, (int)h + OMNI_WM_TITLE_H) < 0)
         return oms_error(vm, "the desktop didn't open the window");
     omni_client_want_pointer(&g_win.c);
+    g_win.glass = !g_man.glass[0] ? OMNI_GLASS_OFF
+                : !strcmp(g_man.glass, "dark") ? OMNI_GLASS_DARK : OMNI_GLASS_LIGHT;
+    if (g_win.glass) {
+        omni_client_glass(&g_win.c, g_win.glass);
+        th_alpha = 1;                       /* drawing goes over the glass  */
+    }
+    win_icon(&g_win.c);
     g_win.w = (int)w;
     g_win.h = (int)h;
     g_win.px = malloc((size_t)g_win.w * (size_t)g_win.h * 4);
     if (!g_win.px) return oms_error(vm, "out of memory");
     raster_init(&g_win.r, g_win.px, g_win.w, g_win.h, g_win.w);
-    raster_fill(&g_win.r, 0, 0, g_win.w, g_win.h, 0xffffffff);
+    raster_fill(&g_win.r, 0, 0, g_win.w, g_win.h,
+                g_win.glass == OMNI_GLASS_DARK ? GLASS_DARK_BG
+                : g_win.glass ? GLASS_LIGHT_BG : 0xffffffff);
     g_win.open = 1;
     g_win.dirty = 1;
     *ret = oms_bool(1);
     return 0;
 }
 
-static uint32_t col(double c) { return (uint32_t)(long)c & 0xffffff; }
+/* colours: 0xRRGGBB, or rgb(r, g, b, alpha) for a see-through one (the
+ * top byte is 255 - alpha, so plain colours are opaque) */
+static uint32_t col(double c) { return (uint32_t)(long long)c & 0xffffff; }
+static unsigned col_a(double c) { return 255 - (((uint32_t)(long long)c >> 24) & 255); }
+static uint32_t col_argb(double c) { return (uint32_t)col_a(c) << 24 | col(c); }
 
+/* clear(), clear(color) or clear(color, x, y, w, h): set the pixels
+ * (see-through colours too: in a glass window that brings the glass
+ * back); no colour or nil = the window's own (GLASS in a glass window) */
 static int n_clear(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
 {
-    double c;
-    if (need_win(vm) || num_arg(vm, argc, a, 0, &c, 0xffffff)) return -1;
-    raster_fill(&g_win.r, 0, 0, g_win.w, g_win.h, 0xff000000u | col(c));
+    double c, x, y, w, h;
+    uint32_t v = g_win.glass == OMNI_GLASS_DARK ? GLASS_DARK_BG
+               : g_win.glass ? GLASS_LIGHT_BG : 0xffffffff;
+    if (need_win(vm)) return -1;
+    if (argc > 0 && a[0].t != OMS_NIL) {
+        if (num_arg(vm, argc, a, 0, &c, 0xffffff)) return -1;
+        v = col_argb(c);
+    }
+    if (num_arg(vm, argc, a, 1, &x, 0) || num_arg(vm, argc, a, 2, &y, 0) ||
+        num_arg(vm, argc, a, 3, &w, g_win.w) || num_arg(vm, argc, a, 4, &h, g_win.h))
+        return -1;
+    raster_fill(&g_win.r, (int)x, (int)y, (int)w, (int)h, v);
     g_win.dirty = 1;
     *ret = oms_nil();
     return 0;
@@ -879,7 +1045,10 @@ static int n_rect(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
     if (need_win(vm) || num_arg(vm, argc, a, 0, &x, NAN) || num_arg(vm, argc, a, 1, &y, NAN) ||
         num_arg(vm, argc, a, 2, &w, NAN) || num_arg(vm, argc, a, 3, &h, NAN) ||
         num_arg(vm, argc, a, 4, &c, 0)) return -1;
-    raster_fill(&g_win.r, (int)x, (int)y, (int)w, (int)h, 0xff000000u | col(c));
+    if (col_a(c) == 255)
+        raster_fill(&g_win.r, (int)x, (int)y, (int)w, (int)h, 0xff000000u | col(c));
+    else                                        /* see-through: on top */
+        th_fill_a(&g_win.r, (int)x, (int)y, (int)w, (int)h, col(c), col_a(c));
     g_win.dirty = 1;
     *ret = oms_nil();
     return 0;
@@ -891,7 +1060,17 @@ static int n_box(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
     if (need_win(vm) || num_arg(vm, argc, a, 0, &x, NAN) || num_arg(vm, argc, a, 1, &y, NAN) ||
         num_arg(vm, argc, a, 2, &w, NAN) || num_arg(vm, argc, a, 3, &h, NAN) ||
         num_arg(vm, argc, a, 4, &c, 0)) return -1;
-    raster_rect(&g_win.r, (int)x, (int)y, (int)w, (int)h, 0xff000000u | col(c));
+    if (w > 0 && h > 0) {
+        th_fill_a(&g_win.r, (int)x, (int)y, (int)w, 1, col(c), col_a(c));
+        if (h > 1)
+            th_fill_a(&g_win.r, (int)x, (int)y + (int)h - 1, (int)w, 1, col(c), col_a(c));
+        if (h > 2) {
+            th_fill_a(&g_win.r, (int)x, (int)y + 1, 1, (int)h - 2, col(c), col_a(c));
+            if (w > 1)
+                th_fill_a(&g_win.r, (int)x + (int)w - 1, (int)y + 1, 1, (int)h - 2, col(c),
+                          col_a(c));
+        }
+    }
     g_win.dirty = 1;
     *ret = oms_nil();
     return 0;
@@ -906,7 +1085,8 @@ static int n_rrect(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
     if (w > 0 && h > 0) {
         if (r > w / 2) r = w / 2;
         if (r > h / 2) r = h / 2;
-        th_round_rect(&g_win.r, (int)x, (int)y, (int)w, (int)h, r < 0 ? 0 : (int)r, col(c), 255);
+        th_round_rect(&g_win.r, (int)x, (int)y, (int)w, (int)h, r < 0 ? 0 : (int)r, col(c),
+                      col_a(c));
     }
     g_win.dirty = 1;
     *ret = oms_nil();
@@ -925,7 +1105,7 @@ static int n_circle(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
             double dx = x + 0.5 - cx, dy = y + 0.5 - cy, d = sqrt(dx * dx + dy * dy);
             double cov = r + 0.5 - d;
             if (cov > 0)
-                th_px(&g_win.r, x, y, col(c), cov >= 1 ? 255 : (unsigned)(cov * 255));
+                th_px(&g_win.r, x, y, col(c), cov >= 1 ? col_a(c) : (unsigned)(cov * col_a(c)));
         }
     g_win.dirty = 1;
     *ret = oms_nil();
@@ -958,7 +1138,7 @@ static int n_line(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
             ex = px - t * dx; ey = py - t * dy;
             cov = wd / 2 + 0.5 - sqrt(ex * ex + ey * ey);
             if (cov > 0)
-                th_px(&g_win.r, x, y, col(c), cov >= 1 ? 255 : (unsigned)(cov * 255));
+                th_px(&g_win.r, x, y, col(c), cov >= 1 ? col_a(c) : (unsigned)(cov * col_a(c)));
         }
     g_win.dirty = 1;
     *ret = oms_nil();
@@ -1005,17 +1185,27 @@ static int n_image(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
     if (!in) return oms_error(vm, "use image(\"file.png\", x, y, width, height)");
     if (num_arg(vm, argc, a, 1, &x, 0) || num_arg(vm, argc, a, 2, &y, 0) ||
         num_arg(vm, argc, a, 3, &w, -1) || num_arg(vm, argc, a, 4, &h, -1)) return -1;
-    /* pictures in your folders or OmniOS's own; reading them needs no permission */
-    if (strncmp(in, "/usr/share/omnios/", 18) == 0)
-        snprintf(path, sizeof(path), "%s", in);
-    else if (!path_ok(vm, in, path, sizeof(path)))
-        return -1;
+    /* pictures the app carries, in your folders or OmniOS's own; reading
+     * them needs no permission */
+    {
+        uint32_t plen;
+        const unsigned char *pd = pkg_file(in, &plen);
+        if (pd)
+            snprintf(path, sizeof(path), "app:%s", in);
+        else if (strncmp(in, "/usr/share/omnios/", 18) == 0)
+            snprintf(path, sizeof(path), "%s", in);
+        else if (!path_ok(vm, in, path, sizeof(path)))
+            return -1;
+    }
     for (i = 0; i < g_nimg; i++)
         if (!strcmp(g_img[i].path, path))
             im = &g_img[i];
     if (!im) {
         int iw, ih, comp;
-        unsigned char *px = stbi_load(path, &iw, &ih, &comp, 4);
+        uint32_t plen = 0;
+        const unsigned char *pd = strncmp(path, "app:", 4) == 0 ? pkg_file(in, &plen) : NULL;
+        unsigned char *px = pd ? stbi_load_from_memory(pd, (int)plen, &iw, &ih, &comp, 4)
+                               : stbi_load(path, &iw, &ih, &comp, 4);
         if (!px) return oms_error(vm, "can't read the picture '%s'", in);
         if (g_nimg == 16) { free(g_img[0].px); memmove(g_img, g_img + 1, sizeof(g_img[0]) * 15); g_nimg--; }
         im = &g_img[g_nimg++];
@@ -1046,7 +1236,7 @@ static int n_present(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
     (void)argc; (void)a;
     if (need_win(vm)) return -1;
     if (!g_win.closed)
-        omni_client_blit(&g_win.c, 0, 0, g_win.w, g_win.h, g_win.px, g_win.w);
+        win_show();
     g_win.dirty = 0;
     *ret = oms_nil();
     return 0;
@@ -1074,7 +1264,7 @@ static int n_event(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
     struct timespec ts;
     if (need_win(vm) || num_arg(vm, argc, a, 0, &ms, -1)) return -1;
     if (g_win.dirty && !g_win.closed) {                /* show what was drawn */
-        omni_client_blit(&g_win.c, 0, 0, g_win.w, g_win.h, g_win.px, g_win.w);
+        win_show();
         g_win.dirty = 0;
     }
     if (g_win.closed) {
@@ -1134,14 +1324,60 @@ static int n_event(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
     }
 }
 
+/* rgb(r, g, b) or rgb(r, g, b, alpha): alpha 0 (clear) .. 255 (solid) */
 static int n_rgb(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
 {
-    double r, g, b;
-    if (num_arg(vm, argc, a, 0, &r, NAN) || num_arg(vm, argc, a, 1, &g, NAN) || num_arg(vm, argc, a, 2, &b, NAN))
+    double r, g, b, al;
+    if (num_arg(vm, argc, a, 0, &r, NAN) || num_arg(vm, argc, a, 1, &g, NAN) ||
+        num_arg(vm, argc, a, 2, &b, NAN) || num_arg(vm, argc, a, 3, &al, 255))
         return -1;
 #define C8(v) ((v) < 0 ? 0 : (v) > 255 ? 255 : (int)(v))
-    *ret = oms_num((double)(C8(r) << 16 | C8(g) << 8 | C8(b)));
+    *ret = oms_num((double)((uint32_t)(255 - C8(al)) << 24 |
+                            (uint32_t)(C8(r) << 16 | C8(g) << 8 | C8(b))));
 #undef C8
+    return 0;
+}
+
+/* date(): the local date and time as a map (year, month, day, hour,
+ * minute, second, weekday 0 = Sunday, yearday), or of time t: date(t) */
+static int n_date(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
+{
+    double t;
+    time_t tt;
+    struct tm tmv;
+    oms_value m;
+    static const char *const days[7] = { "Sunday", "Monday", "Tuesday", "Wednesday",
+                                         "Thursday", "Friday", "Saturday" };
+    static const char *const months[12] = { "January", "February", "March", "April", "May",
+                                            "June", "July", "August", "September", "October",
+                                            "November", "December" };
+    if (num_arg(vm, argc, a, 0, &t, (double)time(NULL))) return -1;
+    tt = (time_t)t;
+    localtime_r(&tt, &tmv);
+    m = oms_map_new(vm);
+    oms_map_set(vm, m, "year", oms_num(tmv.tm_year + 1900));
+    oms_map_set(vm, m, "month", oms_num(tmv.tm_mon + 1));
+    oms_map_set(vm, m, "day", oms_num(tmv.tm_mday));
+    oms_map_set(vm, m, "hour", oms_num(tmv.tm_hour));
+    oms_map_set(vm, m, "minute", oms_num(tmv.tm_min));
+    oms_map_set(vm, m, "second", oms_num(tmv.tm_sec));
+    oms_map_set(vm, m, "weekday", oms_num(tmv.tm_wday));
+    oms_map_set(vm, m, "yearday", oms_num(tmv.tm_yday + 1));
+    oms_map_set(vm, m, "dayname", oms_cstr(vm, days[tmv.tm_wday % 7]));
+    oms_map_set(vm, m, "monthname", oms_cstr(vm, months[tmv.tm_mon % 12]));
+    *ret = m;
+    return 0;
+}
+
+/* resource("name"): the text of a file the app carries, or nil */
+static int n_resource(struct oms_vm *vm, int argc, oms_value *a, oms_value *ret)
+{
+    const char *name = argc > 0 ? oms_str_of(a[0], NULL) : NULL;
+    const unsigned char *d;
+    uint32_t len;
+    if (!name) return oms_error(vm, "use resource(\"name\")");
+    d = pkg_file(name, &len);
+    *ret = d ? oms_str(vm, (const char *)d, len) : oms_nil();
     return 0;
 }
 
@@ -1154,6 +1390,7 @@ static void define_host(struct oms_vm *vm, int argc, char **argv)
         { "rect", n_rect }, { "box", n_box }, { "rrect", n_rrect }, { "circle", n_circle },
         { "line", n_line }, { "text", n_text }, { "textw", n_textw }, { "image", n_image },
         { "present", n_present }, { "event", n_event }, { "rgb", n_rgb },
+        { "resource", n_resource }, { "date", n_date },
     };
     oms_value l = oms_list_new(vm);
     size_t i;
@@ -1164,6 +1401,15 @@ static void define_host(struct oms_vm *vm, int argc, char **argv)
         oms_list_push(vm, l, oms_cstr(vm, argv[k]));
     oms_set_global(vm, "args", l);
     oms_set_global(vm, "HOME", oms_cstr(vm, g_home));
+    /* GLASS: the colour of the window's glass (clear(GLASS, x, y, w, h)
+     * brings it back), white in an ordinary window */
+    {
+        uint32_t g = !g_man.glass[0] ? 0xffffffu
+                   : !strcmp(g_man.glass, "dark") ? GLASS_DARK_BG : GLASS_LIGHT_BG;
+        if (g_man.glass[0])                         /* 0xAARRGGBB -> colour value */
+            g = (255 - (g >> 24)) << 24 | (g & 0xffffff);
+        oms_set_global(vm, "GLASS", oms_num((double)g));
+    }
 }
 
 /* ---- commands -------------------------------------------------------------------------- */
@@ -1198,7 +1444,7 @@ static void fail(const char *fmt, ...)
         con_err(NULL, "\n", 1);
         con_wait_close();
     } else {
-        fprintf(stderr, "omx: %s\n", msg);
+        fprintf(stderr, "omni: %s\n", msg);
     }
 }
 
@@ -1210,7 +1456,27 @@ static int load_program(struct oms_vm *vm, const char *path)
         fail("can't open %s: %s", path, strerror(errno));
         return -1;
     }
-    if (n >= 8 && memcmp(b, OMX_MAGIC, 8) == 0) {      /* an executable */
+    if (omni_pkg_is(b, n)) {                            /* an .omni app */
+        const unsigned char *code;
+        size_t ncode;
+        if (omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err)) < 0) {
+            fail("OmniOS won't run %s: %s.", path, err);
+            free(b);
+            return -1;
+        }
+        sha256_hex(b, n, g_hash);
+        oms_set_name(vm, g_man.source[0] ? g_man.source : path);
+        if (oms_load(vm, code, ncode, err, sizeof(err)) < 0) {
+            fail("can't run %s: %s.", path, err);
+            free(b);
+            return -1;
+        }
+        g_pkg = (unsigned char *)b;                 /* resource(), image() */
+        g_npkg = n;
+        pkg_icon_load();
+        return 0;
+    }
+    if (n >= 8 && memcmp(b, OMX_MAGIC, 8) == 0) {      /* an older .omx */
         const unsigned char *code;
         size_t ncode;
         if (omx_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err)) < 0) {
@@ -1257,7 +1523,7 @@ static int cmd_run(const char *path, int argc, char **argv)
     /* a window it drew in stays until the user closes it */
     if (g_win.open && !g_win.closed) {
         if (g_win.dirty)
-            omni_client_blit(&g_win.c, 0, 0, g_win.w, g_win.h, g_win.px, g_win.w);
+            win_show();
         for (;;) {
             struct omni_client_event e;
             struct pollfd pf = { g_win.c.fd, POLLIN, 0 };
@@ -1277,18 +1543,142 @@ done:
     return r;
 }
 
-static int cmd_build(const char *src, const char *out_path)
+/* a growing byte buffer, for writing apps */
+struct obuf { unsigned char *p; size_t n, cap; int bad; };
+
+static void ob_put(struct obuf *o, const void *d, size_t n)
 {
-    char out[PATH_MAX], err[700], mtext[1024];
+    if (o->bad)
+        return;
+    if (o->n + n > o->cap) {
+        size_t cap = o->cap ? o->cap : 65536;
+        unsigned char *np;
+        while (cap < o->n + n)
+            cap *= 2;
+        if (!(np = realloc(o->p, cap))) {
+            o->bad = 1;
+            return;
+        }
+        o->p = np;
+        o->cap = cap;
+    }
+    memcpy(o->p + o->n, d, n);
+    o->n += n;
+}
+
+static void ob_chunk(struct obuf *o, const char tag[4], const void *d, size_t n)
+{
+    unsigned char h[8];
+    memcpy(h, tag, 4);
+    put32(h + 4, (uint32_t)n);
+    ob_put(o, h, 8);
+    ob_put(o, d, n);
+}
+
+/* the folder part of a source path ("" for the current folder) */
+static void src_dir(const char *src, char *out, size_t n)
+{
+    const char *slash = strrchr(src, '/');
+    if (slash)
+        snprintf(out, n, "%.*s/", (int)(slash - src), src);
+    else
+        out[0] = '\0';
+}
+
+/* the app's picture, scaled to 48 x 48 (area average), as R G B A bytes */
+static int icon_from_picture(const char *path, unsigned char out[OMNI_PKG_ICON * OMNI_PKG_ICON * 4])
+{
+    int w, h, comp, x, y;
+    unsigned char *px = stbi_load(path, &w, &h, &comp, 4);
+    if (!px)
+        return -1;
+    for (y = 0; y < OMNI_PKG_ICON; y++)
+        for (x = 0; x < OMNI_PKG_ICON; x++) {
+            int x0 = x * w / OMNI_PKG_ICON, x1 = (x + 1) * w / OMNI_PKG_ICON;
+            int y0 = y * h / OMNI_PKG_ICON, y1 = (y + 1) * h / OMNI_PKG_ICON, i, j;
+            double r = 0, g = 0, b = 0, a = 0, cnt = 0;
+            if (x1 <= x0) x1 = x0 + 1;
+            if (y1 <= y0) y1 = y0 + 1;
+            for (j = y0; j < y1 && j < h; j++)
+                for (i = x0; i < x1 && i < w; i++) {
+                    const unsigned char *p = px + ((size_t)j * (size_t)w + (size_t)i) * 4;
+                    double al = p[3] / 255.0;
+                    r += p[0] * al; g += p[1] * al; b += p[2] * al; a += al; cnt++;
+                }
+            {
+                unsigned char *o = out + (y * OMNI_PKG_ICON + x) * 4;
+                o[0] = (unsigned char)(a > 0 ? r / a + 0.5 : 0);
+                o[1] = (unsigned char)(a > 0 ? g / a + 0.5 : 0);
+                o[2] = (unsigned char)(a > 0 ? b / a + 0.5 : 0);
+                o[3] = (unsigned char)(cnt > 0 ? a / cnt * 255 + 0.5 : 0);
+            }
+        }
+    stbi_image_free(px);
+    return 0;
+}
+
+static int write_file_atomic(const char *path, const void *d, size_t n, mode_t mode)
+{
+    char tmp[PATH_MAX + 16];
+    FILE *f;
+    snprintf(tmp, sizeof(tmp), "%s.tmp%d", path, (int)getpid());
+    f = fopen(tmp, "wb");
+    if (!f || fwrite(d, 1, n, f) != n || fclose(f) != 0) {
+        if (f)
+            fclose(f);
+        unlink(tmp);
+        return -1;
+    }
+    chmod(tmp, mode);
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+/* the older format: magic, version, manifest, bytecode, seal */
+static int build_omx(const char *out, const char *mtext, const unsigned char *code, size_t ncode)
+{
+    size_t mlen = strlen(mtext), n = 20 + mlen + ncode + 32;
+    unsigned char *file = malloc(n);
+    struct sha256 s;
+    int r;
+    if (!file)
+        return -1;
+    memcpy(file, OMX_MAGIC, 8);
+    put32(file + 8, OMX_VERSION);
+    put32(file + 12, (uint32_t)mlen);
+    memcpy(file + 16, mtext, mlen);
+    put32(file + 16 + mlen, (uint32_t)ncode);
+    memcpy(file + 20 + mlen, code, ncode);
+    sha_init(&s);
+    sha_update(&s, file, n - 32);
+    sha_final_bin(&s, file + n - 32);
+    r = write_file_atomic(out, file, n, 0755);
+    if (r == 0)
+        printf("Built %s (%zu bytes): %s\n", out, n, g_man.name);
+    free(file);
+    return r;
+}
+
+static int cmd_install(const char *path);
+
+/* build src into out_path (NULL: src with .omni); install: then put it
+ * in Start (OmniOS Code's Build does) */
+static int cmd_build(const char *src, const char *out_path, int install)
+{
+    char out[PATH_MAX], err[700], mtext[2048], dir[PATH_MAX];
     struct oms_vm *vm = oms_new();
-    unsigned char *code, *file, hdr[16];
-    size_t ncode, n, mlen;
+    unsigned char *code, ver[4], icon[OMNI_PKG_ICON * OMNI_PKG_ICON * 4];
+    size_t ncode, n, ol;
     char *b = slurp(src, &n);
+    struct obuf o = { 0 };
     struct sha256 s;
     unsigned char digest[32];
-    FILE *f;
+    int nfiles = 0, r = 1;
     if (!b) {
-        fprintf(stderr, "omx: can't open %s: %s\n", src, strerror(errno));
+        fprintf(stderr, "omni: can't open %s: %s\n", src, strerror(errno));
         return 1;
     }
     manifest_from_source(b, src, &g_man);
@@ -1298,7 +1688,6 @@ static int cmd_build(const char *src, const char *out_path)
     }
     oms_save(vm, &code, &ncode);
     manifest_text(&g_man, mtext, sizeof(mtext));
-    mlen = strlen(mtext);
     if (out_path)
         snprintf(out, sizeof(out), "%s", out_path);
     else {
@@ -1307,33 +1696,98 @@ static int cmd_build(const char *src, const char *out_path)
         dot = strrchr(out, '.');
         if (dot && !strchr(dot, '/'))
             *dot = '\0';
-        snprintf(out + strlen(out), sizeof(out) - strlen(out), ".omx");
+        snprintf(out + strlen(out), sizeof(out) - strlen(out), ".omni");
     }
-    n = 20 + mlen + ncode + 32;
-    file = malloc(n);
-    memcpy(hdr, OMX_MAGIC, 8);
-    put32(hdr + 8, OMX_VERSION);
-    put32(hdr + 12, (uint32_t)mlen);
-    memcpy(file, hdr, 16);
-    memcpy(file + 16, mtext, mlen);
-    put32(file + 16 + mlen, (uint32_t)ncode);
-    memcpy(file + 20 + mlen, code, ncode);
-    sha_init(&s);
-    sha_update(&s, file, n - 32);
+    ol = strlen(out);
+    if (ol > 4 && !strcmp(out + ol - 4, ".omx")) {      /* asked for the old kind */
+        r = build_omx(out, mtext, code, ncode) == 0 ? 0 : 1;
+        if (r)
+            fprintf(stderr, "omni: can't write %s: %s\n", out, strerror(errno));
+        goto done;
+    }
+
+    src_dir(src, dir, sizeof(dir));
+    ob_put(&o, omni_pkg_magic, OMNI_PKG_MAGIC_LEN);
+    put32(ver, OMNI_PKG_VERSION);
+    ob_put(&o, ver, 4);
+    ob_chunk(&o, "META", mtext, strlen(mtext));
+    if (g_build.icon_file[0]) {                         /* the app's picture */
+        char ipath[PATH_MAX * 2];
+        snprintf(ipath, sizeof(ipath), "%s%s", g_build.icon_file[0] == '/' ? "" : dir,
+                 g_build.icon_file);
+        if (icon_from_picture(ipath, icon) == 0)
+            ob_chunk(&o, "ICON", icon, sizeof(icon));
+        else {                              /* still an app: with its letter */
+            fprintf(stderr, "omni: can't read the icon picture %s - using the letter %c\n",
+                    ipath, g_man.glyph);
+            g_build.icon_file[0] = '\0';
+        }
+    }
+    ob_chunk(&o, "CODE", code, ncode);
+    if (g_build.include[0]) {                           /* files it carries */
+        char list[1024], *tok, *save = NULL;
+        snprintf(list, sizeof(list), "%s", g_build.include);
+        for (tok = strtok_r(list, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            char fpath[PATH_MAX * 2], *data;
+            const char *base;
+            size_t fn, nl;
+            unsigned char *chunk;
+            while (*tok == ' ')
+                tok++;
+            nl = strlen(tok);
+            while (nl && tok[nl - 1] == ' ')
+                tok[--nl] = '\0';
+            if (!*tok)
+                continue;
+            snprintf(fpath, sizeof(fpath), "%s%s", tok[0] == '/' ? "" : dir, tok);
+            if (!(data = slurp(fpath, &fn))) {
+                fprintf(stderr, "omni: can't read %s (listed in include)\n", fpath);
+                goto done;
+            }
+            base = strrchr(tok, '/');
+            base = base ? base + 1 : tok;
+            nl = strlen(base);
+            chunk = malloc(2 + nl + fn);
+            if (!chunk) {
+                free(data);
+                goto done;
+            }
+            chunk[0] = (unsigned char)(nl >> 8);
+            chunk[1] = (unsigned char)nl;
+            memcpy(chunk + 2, base, nl);
+            memcpy(chunk + 2 + nl, data, fn);
+            ob_chunk(&o, "FILE", chunk, 2 + nl + fn);
+            free(chunk);
+            free(data);
+            nfiles++;
+        }
+    }
+    if (o.bad) {
+        fprintf(stderr, "omni: out of memory\n");
+        goto done;
+    }
+    sha_init(&s);                                       /* the seal, last */
+    sha_update(&s, o.p, o.n);
     sha_final_bin(&s, digest);
-    memcpy(file + n - 32, digest, 32);
-    f = fopen(out, "wb");
-    if (!f || fwrite(file, 1, n, f) != n || fclose(f) != 0) {
-        fprintf(stderr, "omx: can't write %s: %s\n", out, strerror(errno));
-        return 1;
+    ob_chunk(&o, "SEAL", digest, 32);
+    if (o.bad || write_file_atomic(out, o.p, o.n, 0755) != 0) {
+        fprintf(stderr, "omni: can't write %s: %s\n", out, strerror(errno));
+        goto done;
     }
-    chmod(out, 0755);
-    printf("Built %s (%zu bytes): %s\n", out, n, g_man.name);
-    free(file);
+    printf("Built %s (%zu bytes): %s", out, o.n, g_man.name);
+    if (g_build.icon_file[0])
+        printf(", with its picture");
+    if (nfiles)
+        printf(", carrying %d file%s", nfiles, nfiles == 1 ? "" : "s");
+    printf("\n");
+    fflush(stdout);
+    r = install ? cmd_install(out) : 0;
+done:
+    free(o.p);
     free(code);
     free(b);
     oms_free(vm);
-    return 0;
+    return r;
 }
 
 static int cmd_check(const char *src)
@@ -1344,7 +1798,7 @@ static int cmd_check(const char *src)
     struct oms_vm *vm = oms_new();
     int r;
     if (!b) {
-        fprintf(stderr, "omx: can't open %s\n", src);
+        fprintf(stderr, "omni: can't open %s\n", src);
         return 1;
     }
     r = oms_compile(vm, b, src, err, sizeof(err));
@@ -1362,36 +1816,178 @@ static int cmd_info(const char *path)
     size_t n, ncode;
     char *b = slurp(path, &n), err[300], hex[65];
     const unsigned char *code;
-    int k;
+    int k, app;
     if (!b) {
-        fprintf(stderr, "omx: can't open %s\n", path);
+        fprintf(stderr, "omni: can't open %s\n", path);
         return 1;
     }
-    if (omx_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err)) < 0) {
+    app = omni_pkg_is(b, n);
+    if ((app ? omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err))
+             : omx_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err))) < 0) {
         printf("%s: %s\n", path, err);
+        free(b);
         return 1;
     }
     sha256_hex(b, n, hex);
-    printf("OmniOS executable: %s\n  name: %s\n", path, g_man.name);
+    printf("%s: %s\n  name: %s\n", app ? "OmniOS app" : "OmniOS executable (.omx)", path,
+           g_man.name);
+    if (g_man.description[0]) printf("  description: %s\n", g_man.description);
     if (g_man.version[0]) printf("  version: %s\n", g_man.version);
     if (g_man.author[0]) printf("  author: %s\n", g_man.author);
+    if (g_man.glass[0]) printf("  window: %s glass\n", g_man.glass);
     printf("  permissions:");
     if (!g_man.perms) printf(" none");
     for (k = 1; k <= P_SYSTEM; k <<= 1)
         if (g_man.perms & k) printf(" %s", perm_name(k));
-    printf("\n  program: %zu bytes of bytecode\n  seal: intact (SHA-256 %s)\n", ncode, hex);
+    printf("\n  program: %zu bytes of bytecode\n", ncode);
+    if (app) {
+        const unsigned char *d;
+        uint32_t len;
+        printf("  icon: %s\n", omni_pkg_chunk((unsigned char *)b, n, "ICON", 0, &d, &len) == 0
+                                 ? "a picture (48 x 48)" : g_man.icon[0] ? g_man.icon : "-");
+        for (k = 0; omni_pkg_chunk((unsigned char *)b, n, "FILE", k, &d, &len) == 0; k++) {
+            uint32_t nl = len >= 2 ? (uint32_t)d[0] << 8 | d[1] : 0;
+            if (nl + 2 <= len)
+                printf("  carries: %.*s (%u bytes)\n", (int)nl, d + 2, len - 2 - nl);
+        }
+    }
+    printf("  seal: intact (SHA-256 %s)\n", hex);
     free(b);
+    return 0;
+}
+
+/* ---- installed apps: the Apps folder (Start lists what is in it) ------------------- */
+static int cmd_install(const char *path)
+{
+    size_t n, ncode;
+    char *b = slurp(path, &n), err[300], dir[PATH_MAX], dest[PATH_MAX * 2];
+    const char *base = strrchr(path, '/');
+    const unsigned char *code;
+    if (!b) {
+        fprintf(stderr, "omni: can't open %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    if (omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err)) < 0) {
+        fprintf(stderr, "omni: won't install %s: %s\n", path, err);
+        free(b);
+        return 1;
+    }
+    if (!defender_ok(path)) {
+        fprintf(stderr, "omni: OmniOS Defender found a threat in %s\n", path);
+        free(b);
+        return 1;
+    }
+    omni_pkg_user_dir(dir, sizeof(dir));
+    mkdir_p(dir);
+    base = base ? base + 1 : path;
+    snprintf(dest, sizeof(dest), "%s/%s%s", dir, base,
+             strlen(base) > 5 && !strcmp(base + strlen(base) - 5, ".omni") ? "" : ".omni");
+    if (strcmp(dest, path) != 0 && write_file_atomic(dest, b, n, 0755) != 0) {
+        fprintf(stderr, "omni: can't write %s: %s\n", dest, strerror(errno));
+        free(b);
+        return 1;
+    }
+    printf("Installed %s: it's in Start (%s)\n", g_man.name, dest);
+    free(b);
+    return 0;
+}
+
+/* the installed app called name (file name or app name) */
+static int find_installed(const char *name, char *out, size_t on)
+{
+    char dir[PATH_MAX];
+    DIR *d;
+    struct dirent *de;
+    int found = 0;
+    omni_pkg_user_dir(dir, sizeof(dir));
+    if (!(d = opendir(dir)))
+        return 0;
+    while (!found && (de = readdir(d)) != NULL) {
+        char p[PATH_MAX * 2], stem[256];
+        struct omni_pkg_info info;
+        size_t l = strlen(de->d_name);
+        if (l < 6 || strcmp(de->d_name + l - 5, ".omni"))
+            continue;
+        snprintf(stem, sizeof(stem), "%.*s", (int)(l - 5), de->d_name);
+        snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+        if (!strcasecmp(de->d_name, name) || !strcasecmp(stem, name))
+            found = 1;
+        else if (omni_pkg_read_info(p, &info) == 0) {
+            found = !strcasecmp(info.name, name);
+            omni_pkg_free(&info);
+        }
+        if (found)
+            snprintf(out, on, "%s", p);
+    }
+    closedir(d);
+    return found;
+}
+
+static int cmd_remove(const char *name)
+{
+    char p[PATH_MAX * 2];
+    if (!find_installed(name, p, sizeof(p))) {
+        fprintf(stderr, "omni: no app called %s in your Apps folder\n", name);
+        return 1;
+    }
+    if (unlink(p) != 0) {
+        fprintf(stderr, "omni: can't remove %s: %s\n", p, strerror(errno));
+        return 1;
+    }
+    printf("Removed %s\n", p);
+    return 0;
+}
+
+static int list_dir(const char *dir, const char *where)
+{
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    int n = 0;
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        char p[PATH_MAX * 2];
+        struct omni_pkg_info info;
+        size_t l = strlen(de->d_name);
+        if (l < 6 || strcmp(de->d_name + l - 5, ".omni"))
+            continue;
+        snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+        if (omni_pkg_read_info(p, &info) != 0)
+            continue;
+        printf("  %-22s %-8s %-10s %s\n", info.name, info.version[0] ? info.version : "-",
+               where, p);
+        omni_pkg_free(&info);
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+static int cmd_list(void)
+{
+    char dir[PATH_MAX];
+    int n;
+    omni_pkg_user_dir(dir, sizeof(dir));
+    printf("  %-22s %-8s %-10s %s\n", "APP", "VERSION", "WHERE", "FILE");
+    n = list_dir(dir, "yours");
+    n += list_dir(OMNI_PKG_SYS_DIR, "OmniOS");
+    if (!n)
+        printf("  (no apps yet: omni build app.oms, then omni install app.omni)\n");
     return 0;
 }
 
 static void usage(void)
 {
     fprintf(stderr,
-        "omx: OmniOS's program runner\n"
-        "  omx run FILE [ARGS]        run a program (.omx) or OmniScript source (.oms)\n"
-        "  omx build SRC.oms [-o OUT] build an OmniOS executable\n"
-        "  omx check SRC.oms          look for mistakes without running\n"
-        "  omx info FILE.omx          what a program is and what it may do\n");
+        "omni: OmniOS's app runner\n"
+        "  omni run FILE [ARGS]        run an app (.omni, .omx) or OmniScript source (.oms)\n"
+        "  omni build SRC.oms [-o OUT] [--install]\n"
+        "                              build an OmniOS app (SRC.omni), and add it to Start\n"
+        "  omni check SRC.oms          look for mistakes without running\n"
+        "  omni info FILE              what an app is and what it may do\n"
+        "  omni install FILE.omni      add an app to Start (your Apps folder)\n"
+        "  omni remove NAME            take an app out of Start\n"
+        "  omni list                   the apps in Start\n");
 }
 
 int main(int argc, char **argv)
@@ -1407,12 +2003,27 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "run") && argc >= 3)
         return cmd_run(argv[2], argc - 2, argv + 2);
-    if (!strcmp(argv[1], "build") && argc >= 3)
-        return cmd_build(argv[2], argc >= 5 && !strcmp(argv[3], "-o") ? argv[4] : NULL);
+    if (!strcmp(argv[1], "build") && argc >= 3) {
+        const char *out = NULL;
+        int i, install = 0;
+        for (i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "-o") && i + 1 < argc)
+                out = argv[++i];
+            else if (!strcmp(argv[i], "--install"))
+                install = 1;
+        }
+        return cmd_build(argv[2], out, install);
+    }
     if (!strcmp(argv[1], "check") && argc >= 3)
         return cmd_check(argv[2]);
     if (!strcmp(argv[1], "info") && argc >= 3)
         return cmd_info(argv[2]);
+    if (!strcmp(argv[1], "install") && argc >= 3)
+        return cmd_install(argv[2]);
+    if ((!strcmp(argv[1], "remove") || !strcmp(argv[1], "uninstall")) && argc >= 3)
+        return cmd_remove(argv[2]);
+    if (!strcmp(argv[1], "list"))
+        return cmd_list();
     if (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
         usage();
         return 0;

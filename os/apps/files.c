@@ -4,7 +4,8 @@
  * File Manager: browse the file system, starting in the home folder (or
  * the folder given). Folders first, then files, with sizes.
  * Up/Down/PgUp/PgDn/Home/End select, Enter or a double click opens a
- * folder or a file - OmniOS programs (.omx) run, OmniScript and text
+ * folder or a file - OmniOS apps (.omni, shown with their own icon and
+ * name) and programs (.omx) run, OmniScript and text
  * open in OmniOS Code, web pages and pictures in the Browser -,
  * Backspace goes to the parent folder, Esc closes.
  */
@@ -22,6 +23,7 @@
 #include <sys/stat.h>
 
 #include "app.h"
+#include "../gui/omnipkg.h"
 
 #define COLOR     0xd97706          /* amber, as its Start menu icon */
 #define ROW_H     24
@@ -34,6 +36,9 @@ struct entry {
     int  dir;
     char kind;                      /* 'd' folder, 'f' file, 'c' device, 's' other */
     long long size;
+    char app[64];                   /* an .omni app: its name             */
+    uint32_t rgb;                   /* ... and its icon                    */
+    char glyph;
 };
 
 static struct entry g_ents[MAXE];
@@ -84,6 +89,18 @@ static void load(void)
                     : !ok || S_ISREG(st.st_mode) ? 'f'
                     : (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)) ? 'c' : 's';
         }
+        e->app[0] = '\0';
+        e->glyph = 0;
+        if (!e->dir && strlen(e->name) > 5 &&
+            !strcasecmp(e->name + strlen(e->name) - 5, ".omni")) {
+            struct omni_pkg_info info;              /* an app: its name, icon */
+            if (omni_pkg_read_info(path, &info) == 0) {
+                snprintf(e->app, sizeof(e->app), "%s", info.name);
+                e->rgb = info.rgb ? info.rgb : 0x6366f1;
+                e->glyph = info.glyph;
+                omni_pkg_free(&info);
+            }
+        }
         if (e->dir) g_ndirs++; else g_nfiles++;
         g_n++;
     }
@@ -131,8 +148,14 @@ static void draw_list(struct app_win *a)
 
         if (g_top + i == g_sel)
             omni_client_rfill(&a->t.conn, 8, y, W - 16, ROW_H, 6, SEL_BG);
-        icon(a, 18, y + 3, e->dir);
-        snprintf(name, sizeof(name), "%.*s", maxc > 0 && maxc < 63 ? maxc : 63, e->name);
+        if (e->glyph)                               /* an app: its own icon */
+            omni_client_icon(&a->t.conn, 17, y + 2, 20, e->rgb, e->glyph);
+        else
+            icon(a, 18, y + 3, e->dir);
+        if (e->app[0])
+            snprintf(name, sizeof(name), "%.*s", maxc > 0 && maxc < 63 ? maxc : 63, e->app);
+        else
+            snprintf(name, sizeof(name), "%.*s", maxc > 0 && maxc < 63 ? maxc : 63, e->name);
         omni_client_textt(&a->t.conn, 46, y + 8, APP_INK, name);
         if (e->dir)
             snprintf(right, sizeof(right), "%s", strcmp(e->name, "..") ? "Folder" : "Up");
@@ -140,7 +163,11 @@ static void draw_list(struct app_win *a)
             snprintf(right, sizeof(right), "Device");
         else if (e->kind == 's')
             snprintf(right, sizeof(right), "Special");
-        else
+        else if (e->app[0]) {
+            char sz[24];
+            human(e->size, sz, sizeof(sz));
+            snprintf(right, sizeof(right), "App  %s", sz);
+        } else
             human(e->size, right, sizeof(right));
         omni_client_textt(&a->t.conn, W - 24 - (int)strlen(right) * 8, y + 8,
                           APP_DIM, right);
@@ -170,7 +197,8 @@ static void draw(struct app_win *a)
         g_rows = 1;
     draw_list(a);
 
-    omni_client_fill(&a->t.conn, 0, ch - STATUS_H, a->t.w, STATUS_H, 0xf8fafc);
+    omni_client_fill(&a->t.conn, 0, ch - STATUS_H, a->t.w, STATUS_H,
+                     OMNI_SEE(0xf1f3f7, 226));
     omni_client_fill(&a->t.conn, 0, ch - STATUS_H, a->t.w, 1, APP_RULE);
     snprintf(status, sizeof(status), "%d folder%s, %d file%s", g_ndirs,
              g_ndirs == 1 ? "" : "s", g_nfiles, g_nfiles == 1 ? "" : "s");
@@ -221,7 +249,7 @@ static void open_file(const char *name)
 {
     char path[1400], url[1500];
     const char *app = NULL, *arg = path;
-    unsigned char magic[8] = { 0 };
+    unsigned char magic[12] = { 0 };
     FILE *f;
     snprintf(path, sizeof(path), "%s%s%s", g_cwd, strcmp(g_cwd, "/") ? "/" : "", name);
     if ((f = fopen(path, "rb")) != NULL) {
@@ -229,8 +257,8 @@ static void open_file(const char *name)
             magic[0] = 0;
         fclose(f);
     }
-    if (magic[0] == 0x89 && !memcmp(magic + 1, "OMX", 3))
-        app = "/usr/bin/omx";                          /* an OmniOS program */
+    if (omni_pkg_is(magic, 12) || (magic[0] == 0x89 && !memcmp(magic + 1, "OMX", 3)))
+        app = "/usr/bin/omx";                  /* an OmniOS app or program */
     else if (ends(name, ".oms") || ends(name, ".txt") || ends(name, ".md") || ends(name, ".sh") ||
              ends(name, ".conf") || ends(name, ".log") || ends(name, ".c") || ends(name, ".h") ||
              ends(name, ".py") || ends(name, ".json") || ends(name, ".csv"))

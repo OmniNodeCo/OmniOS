@@ -42,19 +42,21 @@
 #include "../gui/wm.h"          /* OMNI_WM_TITLE_H */
 
 #define WIN_W    800
-#define WIN_H    660                /* less on small screens (main) */
+#define WIN_H    700                /* less on small screens (main) */
 #define NAV_W    232
 #define PAD      24
 #define CARD_X   (NAV_W + PAD)
 #define BTN_H    30
 
-#define C_NAV    0xf0f2f5
-#define C_BG     0xf7f8fa
+/* a glass window: the frosted desktop shows through the navigation pane
+ * and, a little less, the page; the cards on it are solid */
+#define C_NAV    OMNI_SEE(0xf3f5f9, 148)
+#define C_BG     OMNI_SEE(0xf7f8fa, 196)
 #define C_CARD   0xffffff
 #define C_BORDER 0xe2e5ea
 #define C_INK    0x1b1f24
 #define C_DIM    0x5f6b7a
-#define C_SEL    0xe2e6ed
+#define C_SEL    OMNI_SEE(0xffffff, 178)   /* selected page: a lighter pane */
 #define C_BTN    0xfbfbfc
 #define C_BTN_BD 0xcfd4db
 #define C_OK     0x15803d
@@ -73,7 +75,7 @@ static const struct { const char *name; char icon; } g_pages[PG_COUNT] = {
 
 /* clickable zones, rebuilt on every redraw */
 enum { Z_NAV, Z_WALL, Z_ACCENT, Z_TOGGLE, Z_ZPREV, Z_ZNEXT, Z_BUTTON, Z_FIELD, Z_ALIGN };
-enum { T_CLOCK24, T_AUTOUPD, T_SIGNIN, T_DESKICONS };
+enum { T_CLOCK24, T_AUTOUPD, T_SIGNIN, T_DESKICONS, T_TRANSP };
 enum { B_STORE, B_PW_OPEN, B_PW_SAVE, B_PW_CANCEL, B_UPD_CHECK, B_UPD_INSTALL,
        B_UPD_RESTART, B_UPD_PAUSE, B_UPD_RESUME };
 
@@ -422,7 +424,7 @@ static void page_personal(struct app *a)
     }
     y += 46 + rows * (th + 30) + 12;
 
-    card(a, y, 92);
+    card(a, y, 134);
     omni_client_textt(c, x0, y + 16, C_INK, "Accent color");
     omni_client_textt(c, x0 + 112, y + 16, C_DIM, "Used for highlights on the taskbar and Start");
     for (i = 0; i < omni_accents_n; i++) {
@@ -434,7 +436,12 @@ static void page_personal(struct app *a)
         omni_client_rfill(c, sx, sy, 30, 30, 15, omni_accents[i].rgb);
         add_zone(a, sx - 4, sy - 4, 38, 38, Z_ACCENT, i);
     }
-    y += 104;
+    /* glass: windows, Start and the taskbar show what is behind them */
+    omni_client_fill(c, x0, y + 89, cw - 36, 1, C_BORDER);
+    omni_client_textt(c, x0, y + 108, C_INK, "Transparency effects");
+    omni_client_textt(c, x0 + 160, y + 108, C_DIM, "Glass windows, Start and taskbar");
+    toggle(a, y + 101, a->set.transparency, T_TRANSP);
+    y += 146;
 
     /* taskbar: icons centred (Windows 11) or on the left; desktop icons */
     card(a, y, 80);
@@ -886,6 +893,7 @@ static void activate(struct app *a, const struct zone *z, int dir)
         if (z->arg == T_AUTOUPD)  a->set.autoupdate = !a->set.autoupdate;
         if (z->arg == T_SIGNIN)   a->set.signin = !a->set.signin;
         if (z->arg == T_DESKICONS) a->set.desktop_icons = !a->set.desktop_icons;
+        if (z->arg == T_TRANSP)   a->set.transparency = !a->set.transparency;
         save(a);
         break;
     case Z_ALIGN:
@@ -1059,6 +1067,7 @@ int main(int argc, char **argv)
         omni_client_close(&a->c);
         return 127;
     }
+    omni_client_glass(&a->c, OMNI_GLASS_LIGHT);
     a->w = WIN_W;
     a->h = h - OMNI_WM_TITLE_H;
     omni_update_read(&a->us);

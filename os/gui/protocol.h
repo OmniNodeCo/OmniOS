@@ -36,7 +36,19 @@
  *           /tmp (tmpfs: memory), copied into the window; files named
  *           /tmp/.omni-blit-* are deleted once read (omni_client_blit
  *           writes one per call)
+ *     BLITA <win> <x> <y> <w> <h> <path>\n   the same, keeping the pixels'
+ *           alpha (a glass window's see-through picture)
  *     PTRON <win>\n                  send me PTR events (pointer moves)
+ *     GLASS <win> <mode>\n           the window is glass: 1 light title
+ *           bar, 2 dark, 0 solid. Its see-through pixels show the frosted
+ *           desktop behind it. Colours may then carry a transparency in a
+ *           top byte: TTRRGGBB (hex) or the same value in decimal, with
+ *           alpha = 255 - TT (OMNI_SEE in client.h), so plain colours stay
+ *           opaque. CLEAR, FILL, RECT and GRAD set pixels to the colour;
+ *           RFILL, the texts and ICON go on top of what is there.
+ *     APPICON <win> <rgb> <glyph>\n  the window's own icon (title bar,
+ *           taskbar), as ICON draws it
+ *     WICON <win> <path>\n           ... or a 48 x 48 picture (as BLITA)
  *     QUIT\n
  *
  *   server -> client:

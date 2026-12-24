@@ -49,7 +49,8 @@
 #define C_GET_LO  0xdbe6ff
 #define C_REMOVE  0xf3f4f6
 #define C_BORDER  0xd1d5db
-#define C_FOOTER  0xf8fafc
+#define C_FOOTER  OMNI_SEE(0xf1f3f7, 226)
+#define C_BODY    OMNI_SEE(0xfbfcfe, 200)   /* glass                  */
 #define C_FOOT_TX 0x4b5563
 #define C_GONE    0x9ca3af
 
@@ -168,7 +169,7 @@ static void draw_row(struct omni_client_conn *c, struct store *s, int i, int y)
     uint32_t bg = (i == s->sel) ? C_SELECT : C_WHITE;
     char meta[64], size[32];
 
-    omni_client_fill(c, 0, y, WIN_W, ROW_H, C_WHITE);
+    omni_client_fill(c, 0, y, WIN_W, ROW_H, C_BODY);
     if (i == s->sel)                               /* inset highlight */
         omni_client_rfill(c, 6, y + 2, WIN_W - 12, ROW_H - 4, 8, C_SELECT);
     else
@@ -188,13 +189,14 @@ static void store_draw(struct omni_client_conn *c, struct store *s)
     char sub[96];
     int r, list_h = s->rows * ROW_H;
 
-    omni_client_grad(c, 0, 0, WIN_W, HEADER_H, C_HEADER, C_HEADER_2, 0);
+    omni_client_grad(c, 0, 0, WIN_W, HEADER_H, OMNI_SEE(C_HEADER, 222),
+                     OMNI_SEE(C_HEADER_2, 238), 0);
     omni_client_text2(c, 18, 16, C_WHITE, "App Store");
     snprintf(sub, sizeof(sub), "%d apps installed, %d more to get",
              store_count(s, 1), store_count(s, 0));
     omni_client_textt(c, 18, 42, C_HEAD_2, sub);
 
-    omni_client_fill(c, 0, HEADER_H, WIN_W, s->h - HEADER_H, C_WHITE);
+    omni_client_fill(c, 0, HEADER_H, WIN_W, s->h - HEADER_H, C_BODY);
     for (r = 0; r < s->rows && s->top + r < omni_catalog_n; r++)
         draw_row(c, s, s->top + r, LIST_Y + r * ROW_H);
     if (omni_catalog_n > s->rows) {             /* scrollbar */
@@ -278,6 +280,7 @@ int main(void)
         omni_client_close(&conn);
         return 127;
     }
+    omni_client_glass(&conn, OMNI_GLASS_LIGHT);
     memset(&g_st, 0, sizeof(g_st));
     g_st.h = h - OMNI_WM_TITLE_H;
     g_st.rows = (g_st.h - LIST_Y - FOOTER_H) / ROW_H;

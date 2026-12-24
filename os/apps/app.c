@@ -22,6 +22,7 @@ void app_init(struct app_win *a, const char *title, int w, int h)
         omni_client_close(&a->t.conn);
         return;
     }
+    omni_client_glass(&a->t.conn, OMNI_GLASS_LIGHT);
     a->t.w = w;
     a->t.h = h;
     a->t.ch = h - OMNI_WM_TITLE_H;
@@ -119,7 +120,7 @@ void app_clear(struct app_win *a)
 void app_box(struct app_win *a, int x, int y, int w, int h, const char *title)
 {
     omni_client_rfill(&a->t.conn, x, y, w, h, 8, APP_RULE);
-    omni_client_rfill(&a->t.conn, x + 1, y + 1, w - 2, h - 2, 7, APP_BG);
+    omni_client_rfill(&a->t.conn, x + 1, y + 1, w - 2, h - 2, 7, APP_CARD);
     if (title)
         omni_client_textt(&a->t.conn, x + 12, y + 10, APP_INK, title);
 }
@@ -138,7 +139,9 @@ int app_header(struct app_win *a, uint32_t color, const char *title,
     int hh = subtitle ? 68 : 52;
     uint32_t right = mix(color, 0x000000, 7, 20);    /* tone on tone */
 
-    omni_client_grad(&a->t.conn, 0, 0, a->t.w, hh, color, right, 0);
+    /* tinted glass in the app's colour, deeper to the right */
+    omni_client_grad(&a->t.conn, 0, 0, a->t.w, hh, OMNI_SEE(color, 222),
+                     OMNI_SEE(right, 238), 0);
     omni_client_text2(&a->t.conn, APP_PAD + 2, subtitle ? 16 : 18, 0xffffff, title);
     if (subtitle)
         omni_client_textt(&a->t.conn, APP_PAD + 2, 42, 0xe0e7ff, subtitle);
