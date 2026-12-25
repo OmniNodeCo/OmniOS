@@ -376,8 +376,11 @@ included, right after the boot loader (nothing on the screen after
 ISOLINUX's `Loading /boot/omnios-bzImage ... ok`). `tools/check-isa.py`
 now stops a build that would do that again: it disassembles every program
 in the image and the kernel's decompressor and EFI stub, and checks how
-each kernel object was compiled. The boot test boots the ISO the way
-plain QEMU does, too.
+each kernel object was compiled. Code that runs only after a check of the
+processor is allowed by name (`--allow-func`): zstd's `*_bmi2` functions
+in the decompressor. The boot test boots the ISO the way plain QEMU does,
+too (TCG, `-cpu qemu64`, 128 MB, one CPU), on BIOS and on UEFI. Fixed in
+2026.4.1.
 
 ### Boot test
 
