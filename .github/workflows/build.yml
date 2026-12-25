@@ -269,6 +269,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 ovmf >/dev/null
+          # QEMU's QXL display adapter is a module of its own (vga-qxl variants)
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-modules-spice >/dev/null ||
+              echo "::notice::no qemu-system-modules-spice: the vga-qxl variants cannot run"
           python3 -m pip install --user --break-system-packages -q pillow || true
           # let the runner user open /dev/kvm (hardware virtualization)
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
@@ -291,11 +294,17 @@ jobs:
               # vmxnet3) and on the one older .vmx files did (IDE, e1000);
               # the kernel handed over directly with a shell on the serial
               # port: the kernel log (initcall times), DHCP on both network
-              # adapters, zombies; the ISO on BIOS firmware
+              # adapters, zombies; the ISO on BIOS firmware; and the ISO the
+              # way plain "qemu-system-x86_64 -cdrom" boots it (no KVM, the
+              # qemu64 processor: the x86-64 baseline, 128 MB, one CPU), on
+              # BIOS and on UEFI: built for a newer processor, OmniOS resets
+              # such a machine before it prints anything
               set -- "$@" --variant iso-efi+sata+vmxnet3 --variant iso-efi \
                           --variant "kernel-efi+vmxnet3:omnios.serialshell initcall_debug log_buf_len=8M" \
                           --variant "kernel-efi:omnios.serialshell" \
-                          --variant iso-bios
+                          --variant iso-bios \
+                          --variant iso-bios+tcg+qemu64+m128+smp1 \
+                          --variant iso-efi+tcg+qemu64+smp1
           fi
           # the latest release boots alternately with this build, if there
           ref=$(ls build/ref/*.iso 2>/dev/null | head -n 1 || true)

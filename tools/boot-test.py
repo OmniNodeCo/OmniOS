@@ -405,7 +405,18 @@ class Boot:
         if self.variant_accel() == "tcg" and self.accel == "kvm":
             timeout = max(timeout, 300)             # emulated: much slower
         try:
-            qmp = QMP(qmp_path)
+            try:
+                qmp = QMP(qmp_path)
+            except OSError:
+                # QEMU did not start (an option this QEMU does not have, e.g.
+                # a display adapter whose module is not installed), or the
+                # machine reset itself before the monitor answered
+                rc = proc.poll()
+                self.result["error"] = ("QEMU did not start" if rc not in (None, 0) else
+                                        "QEMU exited before its monitor answered: the "
+                                        "machine reset itself")
+                self.result["qemu_failed"] = rc not in (None, 0)
+                return self.result          # cleanup() adds what QEMU said
             serial = Serial(ser_path, t0)
             serial.start()
             ppm = os.path.join(self.tmp, "poll.ppm")
@@ -456,32 +467,38 @@ class Boot:
             if serial is not None:
                 self.serial_shell(serial)
         finally:
-            if qmp is not None:
-                try:
-                    qmp.cmd("quit")
-                except (RuntimeError, EOFError, OSError):
-                    pass
-                qmp.close()
+            self.cleanup(proc, qmp)
+        return self.finish(proc, qmp, serial)
+
+    def cleanup(self, proc, qmp):
+        if qmp is not None:
             try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            out = proc.stdout.read().decode("utf-8", "replace") if proc.stdout else ""
-            if out.strip():
-                self.result["qemu_output"] = out.strip()[-2000:]
-            log = os.path.join(self.tmp, "qemu.log")
-            if os.path.exists(log):
-                with open(log, "rb") as f:
-                    f.seek(max(0, os.path.getsize(log) - 400000))
-                    tail = f.read().decode("utf-8", "replace").splitlines()[-400:]
-                with open(os.path.join(self.dir, "qemu-tail.log"), "w") as f:
-                    f.write("\n".join(tail) + "\n")
-                # the exceptions: "check_exception old: 0x.. new 0x.." and
-                # the interrupt lines with the instruction pointer
-                self.result["exceptions"] = [l for l in tail if re.search(
-                    r"check_exception|Triple fault|^\s*\d+: v=|CPU Reset", l)][-14:]
-            shutil.rmtree(self.tmp, ignore_errors=True)
+                qmp.cmd("quit")
+            except (RuntimeError, EOFError, OSError):
+                pass
+            qmp.close()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        out = proc.stdout.read().decode("utf-8", "replace") if proc.stdout else ""
+        if out.strip():
+            self.result["qemu_output"] = out.strip()[-2000:]
+        log = os.path.join(self.tmp, "qemu.log")
+        if os.path.exists(log):
+            with open(log, "rb") as f:
+                f.seek(max(0, os.path.getsize(log) - 400000))
+                tail = f.read().decode("utf-8", "replace").splitlines()[-400:]
+            with open(os.path.join(self.dir, "qemu-tail.log"), "w") as f:
+                f.write("\n".join(tail) + "\n")
+            # the exceptions: "check_exception old: 0x.. new 0x.." and
+            # the interrupt lines with the instruction pointer
+            self.result["exceptions"] = [l for l in tail if re.search(
+                r"check_exception|Triple fault|^\s*\d+: v=|CPU Reset", l)][-14:]
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def finish(self, proc, qmp, serial):
         if serial is not None:
             texts = [t for _, t in serial.lines]
             self.result["serial_lines"] = len(texts)
@@ -1017,8 +1034,10 @@ def main():
                     print(b64[i:i + 120])
                 print("===END===")
 
-    first = [r for r in results if r["variant"] == variants[0] and r.get("build", "this") == "this"]
-    ok = first and all(r.get("desktop") is not None for r in first)
+    # every way of booting this build must reach the desktop (a QEMU
+    # without one of the options, e.g. a display adapter, is only a warning)
+    mine = [r for r in results if r.get("build", "this") == "this" and not r.get("qemu_failed")]
+    ok = mine and all(r.get("desktop") is not None for r in mine)
     ok = ok and all(r["update"].get("result") == "ok" for r in results if r.get("update"))
     ok = ok and not any(r.get("wget_crashed") for r in results if r.get("build", "this") == "this")
     ok = ok and all(r.get("apps_ok") for r in results
