@@ -403,7 +403,7 @@ class Boot:
         qmp = serial = None
         timeout = self.args.timeout
         if self.variant_accel() == "tcg" and self.accel == "kvm":
-            timeout = max(timeout, 300)             # emulated: much slower
+            timeout = max(timeout, 120)             # emulated: slower (~5 s here)
         try:
             try:
                 qmp = QMP(qmp_path)
