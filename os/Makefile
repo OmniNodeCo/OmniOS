@@ -16,7 +16,13 @@
 ROOT      ?= ..
 MUSL_GCC  ?= $(ROOT)/build/sysroot/usr/bin/musl-gcc
 CC        := $(MUSL_GCC)
-CFLAGS    := -std=c99 -Os -Wall -Wextra -ffunction-sections -fdata-sections \
+# The processor OmniOS runs on: the x86-64 baseline, named explicitly. With
+# no -march the compiler's default applies, and GCC on Ubuntu 26.04 with the
+# amd64v3 packages (GitHub's ubuntu-latest) defaults to x86-64-v3 (AVX2,
+# BMI2): programs that die on older processors and on QEMU's default CPU.
+TARGET_CFLAGS ?= -march=x86-64 -mtune=generic
+CFLAGS    := $(TARGET_CFLAGS) \
+             -std=c99 -Os -Wall -Wextra -ffunction-sections -fdata-sections \
              -I lib -I gui -I kernel
 LDFLAGS   := -static -Wl,--gc-sections
 LDLIBS    := -lm

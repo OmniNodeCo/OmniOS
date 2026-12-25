@@ -24,6 +24,15 @@ SIM="$BLD/sysroot"
 KSRC="$ROOT/os/kernel/src"
 KOUT="$BLD/linux"
 JOBS="${OMNIOS_JOBS:-$(nproc 2>/dev/null || echo 2)}"
+# The processor OmniOS is built for: the x86-64 baseline (any 64-bit PC or
+# virtual machine, QEMU's default qemu64 CPU included), named explicitly
+# for musl, BusyBox and the OmniOS programs (os/Makefile); the kernel names
+# it in its own Makefiles. Without -march a compiler's default applies, and
+# GCC on Ubuntu 26.04 with the amd64v3 packages (GitHub's ubuntu-latest)
+# defaults to x86-64-v3: AVX2/BMI2 code, which stops on the first older
+# processor (OmniOS 2026.3 and 2026.4 did not start under plain QEMU).
+TARGET_CFLAGS="-march=x86-64 -mtune=generic"
+export TARGET_CFLAGS
 VERSION="$(tr -d '[:space:]' < "$ROOT/version.txt")"
 
 log()  { printf '\033[1;32m[omnios]\033[0m %s\n' "$*"; }
@@ -31,6 +40,19 @@ warn() { printf '\033[1;33m[omnios]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[omnios]\033[0m %s\n' "$*" >&2; exit 1; }
 
 had() { command -v "$1" >/dev/null 2>&1; }
+
+# Everything that runs on OmniOS must run on the x86-64 baseline (see
+# TARGET_CFLAGS): tools/check-isa.py disassembles programs, and checks how
+# every kernel object was compiled. A failure is the end of the build: an
+# OmniOS that resets the machine on older processors is no release.
+check_isa() {
+    if ! python3 "$ROOT/tools/check-isa.py" "$@"; then
+        if [ "${GITHUB_ACTIONS:-}" = true ]; then
+            echo "::error title=Built for a newer processor::tools/check-isa.py $*: see the log"
+        fi
+        die "built for a newer processor than the x86-64 baseline (TARGET_CFLAGS)"
+    fi
+}
 
 require() {
     for t in "$@"; do
@@ -100,7 +122,7 @@ stage_musl() {
         log "  musl (already built)"
     else
         ( cd "$SRC/musl" && make distclean >/dev/null 2>&1 || true )
-        ( cd "$SRC/musl" && ./configure \
+        ( cd "$SRC/musl" && CFLAGS="$TARGET_CFLAGS" ./configure \
                 --prefix="$SIM/usr" --syslibdir="$SIM/lib" --disable-shared )
         make -C "$SRC/musl" -j"$JOBS"
         make -C "$SRC/musl" install
@@ -159,6 +181,7 @@ stage_busybox() {
     fi
     make -C "$SRC/busybox" -j"$JOBS" \
         CC="$SIM/usr/bin/musl-gcc" \
+        CONFIG_EXTRA_CFLAGS="$TARGET_CFLAGS" \
         CONFIG_STATIC=y
     log "  busybox: $SRC/busybox/busybox"
 }
@@ -181,7 +204,12 @@ stage_os() {
 
 stage_rootfs() {
     log "assembling root filesystem…"
+    require python3 objdump
     stage_binaries
+    # every program in the image (BusyBox may come from the build cache)
+    local progs=("$BLD"/install/os/bin/*)
+    [ -x "$BLD/install/busybox/busybox" ] && progs+=("$BLD/install/busybox/busybox")
+    check_isa "${progs[@]}"
     python3 "$ROOT/tools/make-rootfs.py"
     log "  rootfs: $BLD/rootfs"
 }
@@ -250,6 +278,8 @@ stage_kernel() {
             exit 1
         fi
     )
+    # the kernel, its EFI stub and decompressor: compiled for the baseline
+    check_isa --kernel-build "$KOUT" "$KOUT/arch/x86/boot/compressed/vmlinux"
     # collect the monolithic EFI-stub kernel
     mkdir -p "$BLD/out"
     cp "$KOUT/arch/x86/boot/bzImage" "$BLD/out/omnios-bzImage-$VERSION"
