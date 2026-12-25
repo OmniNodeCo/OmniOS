@@ -20,6 +20,9 @@ Each --variant is one way to boot, and every variant boots --repeat times:
     kernel-efi[:ARGS]    the kernel started by the firmware directly, with
                          ARGS added to its built-in command line, e.g.
                          kernel-efi:quiet or kernel-efi:loglevel=7
+    kernel-bios[:ARGS]   the kernel started by QEMU's own boot loader on
+                         BIOS firmware (like ISOLINUX, but with ARGS: e.g.
+                         earlyprintk=serial,ttyS0,115200 ignore_loglevel)
     update               the ISO on UEFI firmware, then OmniOS Update: the
                          test signs in, waits --update-wait seconds for
                          OmniOS Update to find, download and prepare the
@@ -30,7 +33,9 @@ with options after the mode, joined with "+": sata (the CD-ROM on SATA
 instead of IDE), vmxnet3 or e1000e (the network adapter; e1000 otherwise),
 mN (N MB of memory; 1024 otherwise), smp1 (one CPU; two otherwise), tcg
 (QEMU's emulator, not KVM), qemu64 (QEMU's plain default CPU), vga-X (the
-display adapter: std, cirrus, vmware, qxl, virtio; std otherwise).
+display adapter: std, cirrus, vmware, qxl, virtio; std otherwise), trace
+(QEMU logs the processor's exceptions; the last ones are kept, to see
+where a machine that resets itself was).
 iso-efi+sata+vmxnet3 is the machine the current .vmx describes, and
 iso-bios+tcg+qemu64+m128+smp1 what "qemu-system-x86_64 -cdrom OmniOS.iso"
 gives without any options.
@@ -355,6 +360,8 @@ class Boot:
                "-device", "%s,netdev=n0,romfile=" % nic]
         if mode == "update":
             mode = "iso-efi"
+        if "trace" in opts:
+            cmd += ["-d", "int,cpu_reset,guest_errors", "-D", os.path.join(self.tmp, "qemu.log")]
         if mode in ("iso-efi", "kernel-efi"):
             code, vars_ = find_ovmf()
             vcopy = os.path.join(self.tmp, "OVMF_VARS.fd")
@@ -368,7 +375,7 @@ class Boot:
                         "-device", "ide-cd,drive=cd0,bus=sata0.0,bootindex=0"]
             else:
                 cmd += ["-device", "ide-cd,drive=cd0,bus=ide.1,unit=0,bootindex=0"]
-        elif mode == "kernel-efi":
+        elif mode in ("kernel-efi", "kernel-bios"):
             if not self.kernel:
                 raise SystemExit("boot-test: %s needs --kernel" % self.variant)
             cmd += ["-kernel", self.kernel, "-append", extra]
@@ -406,7 +413,11 @@ class Boot:
             last = None
             while time.time() - t0 < timeout:
                 if proc.poll() is not None:
-                    self.result["error"] = "QEMU exited (%s)" % proc.returncode
+                    # -no-reboot: a machine that resets itself (a triple
+                    # fault, or the kernel restarting after a panic) ends QEMU
+                    self.result["error"] = ("QEMU exited (%s) after %.1f s: the machine reset "
+                                            "itself, or QEMU stopped" % (proc.returncode,
+                                                                         time.time() - t0))
                     break
                 try:
                     qmp.cmd("screendump", filename=ppm)
@@ -433,7 +444,8 @@ class Boot:
                     self.result["last_screen"] = {"size": [last[0], last[1]],
                                                   "black": round(last[2], 3),
                                                   "mean": round(last[3], 1)}
-                self.shot(qmp, "timeout")
+                if proc.poll() is None:
+                    self.shot(qmp, "timeout")
             else:
                 time.sleep(1.5)                  # let the lock screen settle
                 self.shot(qmp, "1-lock")
@@ -458,6 +470,17 @@ class Boot:
             out = proc.stdout.read().decode("utf-8", "replace") if proc.stdout else ""
             if out.strip():
                 self.result["qemu_output"] = out.strip()[-2000:]
+            log = os.path.join(self.tmp, "qemu.log")
+            if os.path.exists(log):
+                with open(log, "rb") as f:
+                    f.seek(max(0, os.path.getsize(log) - 400000))
+                    tail = f.read().decode("utf-8", "replace").splitlines()[-400:]
+                with open(os.path.join(self.dir, "qemu-tail.log"), "w") as f:
+                    f.write("\n".join(tail) + "\n")
+                # the exceptions: "check_exception old: 0x.. new 0x.." and
+                # the interrupt lines with the instruction pointer
+                self.result["exceptions"] = [l for l in tail if re.search(
+                    r"check_exception|Triple fault|^\s*\d+: v=|CPU Reset", l)][-14:]
             shutil.rmtree(self.tmp, ignore_errors=True)
         if serial is not None:
             texts = [t for _, t in serial.lines]
@@ -972,7 +995,9 @@ def main():
             if r.get("error"):
                 print("::warning title=Boot %s [%s] run %d::%s%%0A%s" % (
                     r["variant"], r.get("build", "this"), r["run"], gh_escape(r["error"]),
-                    gh_escape("\n".join(r.get("serial_tail", [])[-12:]))))
+                    gh_escape("\n".join(r.get("serial_tail", [])[-20:] +
+                                         r.get("qemu_output", "").splitlines()[-4:] +
+                                         r.get("exceptions", [])))))
 
     if args.print_thumbs:
         wanted = set(args.print_thumbs.split(","))
