@@ -29,7 +29,10 @@ KBUILD_CFLAGS += -fno-strict-aliasing -fPIE
 KBUILD_CFLAGS += -Wundef
 KBUILD_CFLAGS += -DDISABLE_BRANCH_PROFILING
 cflags-$(CONFIG_X86_32) := -march=i386
-cflags-$(CONFIG_X86_64) := -mcmodel=small -mno-red-zone
+# OmniOS: -march=x86-64, not the compiler's default target: the decompressor
+# runs before the kernel can tell which instructions the processor has, and a
+# missing one resets the machine without a message
+cflags-$(CONFIG_X86_64) := -mcmodel=small -mno-red-zone -march=x86-64
 KBUILD_CFLAGS += $(cflags-y)
 KBUILD_CFLAGS += -mno-mmx -mno-sse
 KBUILD_CFLAGS += -ffreestanding -fshort-wchar

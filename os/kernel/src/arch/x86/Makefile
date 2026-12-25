@@ -183,7 +183,11 @@ else
         cflags-$(CONFIG_MPSC)		+= -march=nocona
         cflags-$(CONFIG_MCORE2)		+= -march=core2
         cflags-$(CONFIG_MATOM)		+= -march=atom
-        cflags-$(CONFIG_GENERIC_CPU)	+= -mtune=generic
+        # OmniOS: name the baseline: a compiler whose default target is
+        # higher (GCC on Ubuntu 26.04 with amd64v3: x86-64-v3, BMI2, MOVBE,
+        # LZCNT) would otherwise build a "generic" kernel that stops on the
+        # first older processor, or QEMU's default CPU (qemu64)
+        cflags-$(CONFIG_GENERIC_CPU)	+= -march=x86-64 -mtune=generic
         KBUILD_CFLAGS += $(cflags-y)
 
         rustflags-$(CONFIG_MK8)		+= -Ctarget-cpu=k8

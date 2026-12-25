@@ -10,7 +10,9 @@
 cflags-y			:= $(KBUILD_CFLAGS)
 
 cflags-$(CONFIG_X86_32)		:= -march=i386
-cflags-$(CONFIG_X86_64)		:= -mcmodel=small
+# OmniOS: the x86-64 baseline, not the compiler's default target (the stub
+# is the first kernel code a UEFI machine runs)
+cflags-$(CONFIG_X86_64)		:= -mcmodel=small -march=x86-64
 cflags-$(CONFIG_X86)		+= -m$(BITS) -D__KERNEL__ -std=gnu11 \
 				   -fPIC -fno-strict-aliasing -mno-red-zone \
 				   -mno-mmx -mno-sse -fshort-wchar \
