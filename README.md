@@ -56,6 +56,7 @@ tools/make-rootfs.py               assembles build/rootfs (the OS itself)
 tools/make-iso.py                  assembles the hybrid BIOS+UEFI ISO + .vmx
 tools/make-fat.py                  pure-Python FAT image builder for the EFI System Partition
 tools/boot-test.py                 boots the ISO in QEMU/KVM, times it, screenshots (CI)
+tools/check-isa.py                 checks that everything is built for the x86-64 baseline
 tools/config/busybox.config        BusyBox build config
 .github/workflows/build.yml        CI: builds kernel + ISO (ccache + prebuilt-userspace caches), boot test
 .github/workflows/release.yml      publishes the ISO as a GitHub release
@@ -352,16 +353,40 @@ The ready-to-boot artifacts land in `build/out/`:
   folder and open the `.vmx`. It boots with UEFI firmware from a SATA
   CD-ROM, with a vmxnet3 network adapter, and logs the serial console to
   `omnios-serial.log`; set `firmware = "bios"` to boot legacy.
+- **QEMU**: `qemu-system-x86_64 -cdrom OmniOS-<version>-amd64.iso` is
+  enough (BIOS firmware, QEMU's default `qemu64` processor, 128 MB). Add
+  `-m 1G` for room for apps, and hardware acceleration where the host has it
+  (`-accel kvm` on Linux, `-accel whpx` on Windows, `-accel hvf` on an Intel
+  Mac) to make it faster; `-bios` with OVMF boots it with UEFI.
 - The kernel's command line is built in (`CONFIG_CMDLINE`, the same for
   both firmware types): the consoles, `quiet` (only errors while the
   kernel starts; OmniOS turns the log level back up once it runs) and
   `driver_async_probe` for the slowest drivers.
 
+### Processor
+
+OmniOS runs on any 64-bit x86 processor: everything is compiled for the
+x86-64 baseline, which `scripts/build.sh` (`TARGET_CFLAGS`), `os/Makefile`
+and the kernel's own Makefiles name explicitly (`-march=x86-64`). Without
+it the compiler's default target applies, and GCC on GitHub's
+`ubuntu-latest` (Ubuntu 26.04 with the amd64v3 packages) defaults to
+x86-64-v3 (AVX2, BMI2): OmniOS 2026.3 and 2026.4 were built that way and
+reset processors without those extensions, QEMU's default `qemu64`
+included, right after the boot loader (nothing on the screen after
+ISOLINUX's `Loading /boot/omnios-bzImage ... ok`). `tools/check-isa.py`
+now stops a build that would do that again: it disassembles every program
+in the image and the kernel's decompressor and EFI stub, and checks how
+each kernel object was compiled. The boot test boots the ISO the way
+plain QEMU does, too.
+
 ### Boot test
 
 `tools/boot-test.py` boots the ISO in QEMU with KVM, on hardware close to
 the VMware VM (UEFI firmware, CD-ROM, network adapter, PS/2 keyboard and
-VMware mouse, 1 GB, 2 CPUs), and times how long it takes until the desktop
+VMware mouse, 1 GB, 2 CPUs), and also the way plain QEMU boots it (no KVM,
+the `qemu64` processor, 128 MB, one CPU; options after the variant, e.g.
+`iso-bios+tcg+qemu64+m128+smp1`, or `vga-qxl` for another display
+adapter), and times how long it takes until the desktop
 (the lock screen) is on the screen. Then it presses a key, signs in, opens
 Start and Quick Settings, with a screenshot of each. With
 `omnios.serialshell` on the kernel command line OmniOS opens a root shell
