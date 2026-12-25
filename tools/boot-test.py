@@ -27,8 +27,13 @@ Each --variant is one way to boot, and every variant boots --repeat times:
                          restarts from the Win+X menu and checks that the
                          newer version comes up (boot an older release)
 with options after the mode, joined with "+": sata (the CD-ROM on SATA
-instead of IDE), vmxnet3 or e1000e (the network adapter; e1000 otherwise).
-iso-efi+sata+vmxnet3 is the machine the current .vmx describes.
+instead of IDE), vmxnet3 or e1000e (the network adapter; e1000 otherwise),
+mN (N MB of memory; 1024 otherwise), smp1 (one CPU; two otherwise), tcg
+(QEMU's emulator, not KVM), qemu64 (QEMU's plain default CPU), vga-X (the
+display adapter: std, cirrus, vmware, qxl, virtio; std otherwise).
+iso-efi+sata+vmxnet3 is the machine the current .vmx describes, and
+iso-bios+tcg+qemu64+m128+smp1 what "qemu-system-x86_64 -cdrom OmniOS.iso"
+gives without any options.
 
 How "the desktop is on the screen" is told: the screen is captured every
 0.2 s, and the desktop (lock screen, wallpaper) is the first picture with
@@ -314,8 +319,15 @@ class Boot:
         self.dir = os.path.join(outdir, self.name)
         os.makedirs(self.dir, exist_ok=True)
         self.tmp = tempfile.mkdtemp(prefix="omni-qemu-")
-        self.result = {"variant": variant, "build": build, "run": index, "accel": accel,
-                       "screens": [], "desktop": None}
+        self.result = {"variant": variant, "build": build, "run": index,
+                       "accel": self.variant_accel(), "screens": [], "desktop": None}
+
+    def opts(self):
+        return self.variant.partition(":")[0].split("+")[1:]
+
+    # KVM, unless the variant asks for QEMU's emulator
+    def variant_accel(self):
+        return "tcg" if "tcg" in self.opts() else self.accel
 
     # the QEMU command line for this variant
     def command(self):
@@ -325,11 +337,15 @@ class Boot:
         nic = "vmxnet3" if "vmxnet3" in opts else "e1000e" if "e1000e" in opts else "e1000"
         qmp = os.path.join(self.tmp, "qmp.sock")
         ser = os.path.join(self.tmp, "serial.sock")
+        accel = self.variant_accel()
+        mem = next((o[1:] for o in opts if re.fullmatch(r"m\d+", o)), "1024")
+        vga = next((o[4:] for o in opts if o.startswith("vga-")), "std")
+        cpu = "qemu64" if "qemu64" in opts else "host" if accel == "kvm" else "max"
         cmd = [a.qemu,
-               "-machine", "pc,accel=%s" % self.accel,
-               "-cpu", "host" if self.accel == "kvm" else "max",
-               "-m", "1024", "-smp", "2",
-               "-display", "none", "-vga", "std",
+               "-machine", "pc,accel=%s" % accel,
+               "-cpu", cpu,
+               "-m", mem, "-smp", "1" if "smp1" in opts else "2",
+               "-display", "none", "-vga", vga,
                "-no-reboot",
                "-qmp", "unix:%s,server=on,wait=off" % qmp,
                "-chardev", "socket,id=ser0,path=%s,server=on,wait=off,logfile=%s"
@@ -379,6 +395,8 @@ class Boot:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         qmp = serial = None
         timeout = self.args.timeout
+        if self.variant_accel() == "tcg" and self.accel == "kvm":
+            timeout = max(timeout, 300)             # emulated: much slower
         try:
             qmp = QMP(qmp_path)
             serial = Serial(ser_path, t0)
