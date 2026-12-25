@@ -3003,7 +3003,12 @@ void omni_shell_run(void)
     if (osfb_wait("/dev/fb0", 50, 200) < 0)
         omni_console_puts("desktop: no framebuffer\n");
     if (osfb_open(&fb, "/dev/fb0") < 0) {
-        omni_console_puts("desktop: cannot open /dev/fb0\n");
+        /* on the text screen the machine was left with: say what to do */
+        omni_console_puts("desktop: cannot open /dev/fb0: OmniOS has no driver for "
+                          "this display adapter.\n"
+                          "desktop: QEMU: -vga std, virtio, qxl or cirrus; "
+                          "VirtualBox: VMSVGA; VMware: the default SVGA adapter; "
+                          "or start the machine with UEFI firmware.\n");
         return;
     }
     omni_console_puts("desktop: framebuffer ready\n");
