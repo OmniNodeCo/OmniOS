@@ -837,7 +837,8 @@ def summarize(results, accel, sizes):
             fmt(ready - user) if ready is not None and user is not None else "–"))
         msg = "desktop on screen after %s (%s; runs: %s); kernel started at %s, " \
               "/init at %s, desktop ready %s later" % (
-                  fmt(med), accel, ", ".join(fmt(x, "") for x in ok) or "none",
+                  fmt(med), runs[0].get("accel") or accel,
+                  ", ".join(fmt(x, "") for x in ok) or "none",
                   fmt(k_start), fmt(user),
                   fmt(ready - user) if ready is not None and user is not None else "–")
         if not ok:
@@ -926,7 +927,8 @@ def main():
                 builds.append((args.ref_name, args.ref_iso, args.ref_kernel))
             for build, iso, kernel in builds:
                 boot = Boot(args, variant, rep, accel, args.out, build, iso, kernel)
-                print("boot-test: %s [%s] (run %d, %s)..." % (variant, build, rep, accel),
+                print("boot-test: %s [%s] (run %d, %s)..." % (variant, build, rep,
+                                                               boot.variant_accel()),
                       flush=True)
                 r = boot.run(interact=(rep == 1 and vi == 0 and build == "this"
                                        and not args.no_interact))
