@@ -279,7 +279,9 @@ stage_kernel() {
         fi
     )
     # the kernel, its EFI stub and decompressor: compiled for the baseline
-    check_isa --kernel-build "$KOUT" "$KOUT/arch/x86/boot/compressed/vmlinux"
+    # (zstd's *_bmi2 functions run only when CPUID reports BMI1 and BMI2)
+    check_isa --kernel-build "$KOUT" --allow-func '_bmi2(\.|$)' \
+        "$KOUT/arch/x86/boot/compressed/vmlinux"
     # collect the monolithic EFI-stub kernel
     mkdir -p "$BLD/out"
     cp "$KOUT/arch/x86/boot/bzImage" "$BLD/out/omnios-bzImage-$VERSION"
