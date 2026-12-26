@@ -108,8 +108,9 @@ musl, and lives in `os/`:
   apps (Start, File Manager, Defender); `font` TrueType text (stb_truetype, glyphs cached per
   size and quarter-pixel position); `scenes` the painted wallpapers;
   `icons` the vector pictograms for every app and Settings page; `catalog` the app catalog behind the Start menu and the App Store;
-  `settings` the user's settings file (wallpaper, accent colour, clock,
-  time zone, taskbar, desktop icons, updates, sign-in); `account` the
+  `settings` the user's settings file (wallpaper, accent colour, clock and
+  date, time zone, taskbar, desktop icons, notifications, automatic lock,
+  updates, sign-in); `account` the
   sign-in account and its password (`/etc/shadow`); `updstat` the OmniOS
   Update status shared by the updater, Settings and the desktop; `netinfo`
   the network status (address, gateway, DNS, traffic) for the taskbar and
@@ -119,9 +120,11 @@ musl, and lives in `os/`:
   the VT100-subset emulator in `vt.c`), `omnios-files`, `omnios-calc`,
   `omnios-edit`, `omnios-sysinfo`, `omnios-about`, `omnios-settings` (the
   Windows 11-style Settings app: System, Network & internet,
-  Personalization, Apps, Accounts, Time & language, OmniOS Update), and
-  `omnios-store`, the App Store, which
-  installs and removes apps from the Start menu — including the ones that
+  Personalization, Apps, Accounts, Time & language, Notifications, OmniOS
+  Update), and `omnios-store`, the App Store with a featured app, category
+  browsing, search, app pages (publisher, version, rating, size) and
+  install/remove progress. It installs and removes apps from the Start
+  menu — including the ones that
   only come from the store: `omnios-clock`, `omnios-snake`,
   `omnios-taskmgr` (Task Manager), `omnios-calendar`, `omnios-mines`
   (Minesweeper), `omnios-2048` and `omnios-tictactoe`. The installed set
@@ -146,8 +149,9 @@ The desktop follows Windows 11:
   other open apps join them. A dash marks open apps, a longer accent dash
   the focused one; an app's windows share one icon (click cycles through
   them), and a right-click offers a new window or **Close window**. The
-  tray has OmniOS Update, the network icon (Quick Settings) and the clock
-  (calendar).
+  tray has OmniOS Update (Settings > Notifications), the network icon
+  (Quick Settings) and the clock (calendar; seconds and date are options
+  in Settings > Time & language).
 - **Start**: type to search apps, Settings pages and App Store apps; a
   pinned grid of the installed apps; **Recommended** (update status,
   network, more apps, personalize); the account (settings, lock) and power

@@ -77,6 +77,9 @@ void omni_settings_defaults(struct omni_settings *s)
     s->signin = 1;
     s->desktop_icons = 1;
     s->transparency = 1;
+    s->taskbar_date = 1;
+    s->notifications = 1;
+    s->tray_update = 1;
 }
 
 static int find_name(const char *v, int n, const char *(*name_at)(int))
@@ -128,6 +131,16 @@ int omni_settings_load(struct omni_settings *s)
             s->desktop_icons = atoi(v) != 0;
         } else if (strcmp(line, "pause_until") == 0) {
             s->pause_until = atol(v);
+        } else if (strcmp(line, "clock_seconds") == 0) {
+            s->clock_seconds = atoi(v) != 0;
+        } else if (strcmp(line, "taskbar_date") == 0) {
+            s->taskbar_date = atoi(v) != 0;
+        } else if (strcmp(line, "notifications") == 0) {
+            s->notifications = atoi(v) != 0;
+        } else if (strcmp(line, "tray_update") == 0) {
+            s->tray_update = atoi(v) != 0;
+        } else if (strcmp(line, "idle_lock") == 0) {
+            s->idle_lock = atoi(v) != 0;
         }
     }
     fclose(f);
@@ -163,6 +176,11 @@ int omni_settings_save(const struct omni_settings *s)
     fprintf(f, "transparency=%d\n", s->transparency ? 1 : 0);
     if (s->pause_until > time(NULL))
         fprintf(f, "pause_until=%ld\n", s->pause_until);
+    fprintf(f, "clock_seconds=%d\n", s->clock_seconds ? 1 : 0);
+    fprintf(f, "taskbar_date=%d\n", s->taskbar_date ? 1 : 0);
+    fprintf(f, "notifications=%d\n", s->notifications ? 1 : 0);
+    fprintf(f, "tray_update=%d\n", s->tray_update ? 1 : 0);
+    fprintf(f, "idle_lock=%d\n", s->idle_lock ? 1 : 0);
     if (fclose(f) != 0 || rename(tmp, path) != 0) {
         unlink(tmp);
         return -1;

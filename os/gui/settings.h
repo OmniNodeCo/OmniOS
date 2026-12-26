@@ -25,10 +25,19 @@ struct omni_settings {
     int desktop_icons;      /* This PC, Terminal... on the desktop          */
     int transparency;       /* glass: see-through, frosted windows + panels */
     long pause_until;       /* no automatic updates before this time (0)    */
+    /* taskbar clock */
+    int clock_seconds;      /* taskbar clock shows seconds                 */
+    int taskbar_date;       /* taskbar clock shows today's date            */
+    /* notifications */
+    int notifications;      /* pop up update banners above the taskbar     */
+    int tray_update;        /* show the update icon in the taskbar tray    */
+    /* sign-in & lock */
+    int idle_lock;          /* lock the screen after OMNI_IDLE_LOCK_SECS   */
 };
 
 #define OMNI_PAUSE_STEP  (7L * 86400)     /* "Pause for 1 week"             */
 #define OMNI_PAUSE_MAX   (35L * 86400)    /* at most 5 weeks, like Windows  */
+#define OMNI_IDLE_LOCK_SECS (5 * 60)      /* automatic lock after 5 minutes */
 
 struct omni_accent  { const char *name; uint32_t rgb; };
 struct omni_zone    { const char *name; const char *tz; };   /* POSIX TZ rule */

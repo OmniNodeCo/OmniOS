@@ -8,8 +8,9 @@
  *   Network & internet  connection, IP address, DNS, traffic
  *   Personalization  wallpaper, accent colour, taskbar, desktop icons
  *   Apps             installed apps, link to the App Store
- *   Accounts         password, sign-in screen, lock screen
- *   Time & language  time zone, 24-hour clock
+ *   Accounts         password, sign-in screen, lock automatically
+ *   Time & language  time zone, 24-hour clock, seconds, date, language
+ *   Notifications    update banners and the taskbar's update tray icon
  *   OmniOS Update    check / download / restart, pause, automatic updates,
  *                    history
  *
@@ -65,17 +66,18 @@
 enum { K_ESC = 1, K_BACKSPACE = 14, K_TAB = 15, K_ENTER = 28, K_SPACE = 57,
        K_KPENTER = 96, K_UP = 103, K_LEFT = 105, K_RIGHT = 106, K_DOWN = 108 };
 
-enum { PG_SYSTEM, PG_NETWORK, PG_PERSONAL, PG_APPS, PG_ACCOUNTS, PG_TIME, PG_UPDATE,
-       PG_COUNT };
+enum { PG_SYSTEM, PG_NETWORK, PG_PERSONAL, PG_APPS, PG_ACCOUNTS, PG_TIME,
+       PG_NOTIFY, PG_UPDATE, PG_COUNT };
 static const struct { const char *name; char icon; } g_pages[PG_COUNT] = {
     { "System", 'm' }, { "Network & internet", 'w' }, { "Personalization", 'p' },
     { "Apps", 'a' }, { "Accounts", 'u' }, { "Time & language", 't' },
-    { "OmniOS Update", 'U' },
+    { "Notifications", 'U' }, { "OmniOS Update", 'U' },
 };
 
 /* clickable zones, rebuilt on every redraw */
 enum { Z_NAV, Z_WALL, Z_ACCENT, Z_TOGGLE, Z_ZPREV, Z_ZNEXT, Z_BUTTON, Z_FIELD, Z_ALIGN };
-enum { T_CLOCK24, T_AUTOUPD, T_SIGNIN, T_DESKICONS, T_TRANSP };
+enum { T_CLOCK24, T_AUTOUPD, T_SIGNIN, T_DESKICONS, T_TRANSP,
+       T_CLOCKSEC, T_TASKDATE, T_NOTIF, T_TRAYUPD, T_IDLELOCK };
 enum { B_STORE, B_PW_OPEN, B_PW_SAVE, B_PW_CANCEL, B_UPD_CHECK, B_UPD_INSTALL,
        B_UPD_RESTART, B_UPD_PAUSE, B_UPD_RESUME };
 
@@ -86,7 +88,7 @@ struct app {
     int w, h;                       /* content size                      */
     int page;
     struct omni_settings set;
-    struct zone z[48];
+    struct zone z[72];
     int nz, focus;                  /* focus: zone index, -1 = none       */
     /* Accounts: password form */
     int pw_open, pw_field, pw_ok;
@@ -559,7 +561,64 @@ static void page_accounts(struct app *a)
     row_card(a, y, 64, "Sign-in screen", "Show the sign-in screen when OmniOS starts");
     toggle(a, y + 21, a->set.signin, T_SIGNIN);
     y += 76;
+    row_card(a, y, 64, "Lock automatically",
+             "Lock the screen after 5 minutes without activity");
+    toggle(a, y + 21, a->set.idle_lock, T_IDLELOCK);
+    y += 76;
     row_card(a, y, 64, "Lock your screen", "Press Windows + L at any time");
+}
+
+/* Notifications: update banners and the taskbar's update tray icon */
+static void page_notify(struct app *a)
+{
+    struct omni_client_conn *c = &a->c;
+    int y = 62, cw = card_w(a), x0 = CARD_X + 18, on = a->set.notifications;
+    int pw = cw - 36, px = x0, py = y + 42, ph = 112;
+
+    card(a, y, 184);
+    omni_client_textt(c, x0, y + 16, C_INK, "Update notifications");
+    omni_client_textt(c, x0 + 152, y + 16, C_DIM,
+                      on ? "Notification banners are on" : "Notification banners are off");
+    /* a preview of the banner the desktop shows above the taskbar */
+    omni_client_rfill(c, px, py, pw, ph, 10, on ? 0x1e293b : 0xcbd5e1);
+    if (on) {
+        int bw = 110, bh = 26, lx = px + pw - 14 - bw;
+        int by = py + ph - 12 - bh;
+        omni_client_rfill(c, px + 1, py + 1, pw - 2, ph - 2, 9, 0x111827);
+        omni_client_rfill(c, px + 1, py + 1, pw - 2, 1, 0, 0x1f2937);
+        omni_client_icon(c, px + 16, py + 12, 24, 0, 'U');
+        omni_client_textt(c, px + 48, py + 12, 0xf3f5f9, "OmniOS Update");
+        omni_client_textt(c, px + 48, py + 34, 0x9ca3af, "An update is available");
+        omni_client_textt(c, px + 48, py + 52, 0x6b7280,
+                          "Download it now or install it after you restart.");
+        omni_client_rfill(c, px + 14, by, bw, bh, 6, 0x3b82f6);
+        omni_client_textt_box(c, px + 14, by + 9, bw, OMNI_ALIGN_CENTER, 0xffffff, "Download");
+        omni_client_rfill(c, lx, by, bw, bh, 6, 0x334155);
+        omni_client_textt_box(c, lx, by + 9, bw, OMNI_ALIGN_CENTER, 0xf3f5f9, "Later");
+        omni_client_textt(c, px + 12, py + ph - 4 - 8, 0x6b7280, "Preview");
+    } else {
+        omni_client_textt_box(c, px + 1, py + 42, pw - 2, OMNI_ALIGN_CENTER, 0x475569,
+                              "No banner");
+        omni_client_textt_box(c, px + 1, py + 64, pw - 2, OMNI_ALIGN_CENTER, 0x64748b,
+                              "You won't be interrupted when an update is ready.");
+    }
+    y += 196;
+
+    row_card(a, y, 64, "Show update banners",
+             "Pop up a notification when an update is available or ready");
+    toggle(a, y + 21, a->set.notifications, T_NOTIF);
+    y += 76;
+    row_card(a, y, 64, "Show update icon in the taskbar",
+             "Keep the update tray icon visible while an update is waiting");
+    toggle(a, y + 21, a->set.tray_update, T_TRAYUPD);
+    y += 76;
+
+    omni_client_textt(c, CARD_X + 4, y, C_DIM,
+                      "Banners slide in above the taskbar in the bottom-right corner and");
+    omni_client_textt(c, CARD_X + 4, y + 16, C_DIM,
+                      "fade after 12 seconds unless you point at them. With the tray icon");
+    omni_client_textt(c, CARD_X + 4, y + 32, C_DIM,
+                      "off, update news still appears in Quick Settings and OmniOS Update.");
 }
 
 static void page_time(struct app *a)
@@ -572,12 +631,19 @@ static void page_time(struct app *a)
 
     localtime_r(&t, &tmv);
     card(a, y, 96);
-    if (a->set.clock24)
-        strftime(s, sizeof(s), "%H:%M:%S", &tmv);
-    else {
+    if (a->set.clock24) {
+        if (a->set.clock_seconds)
+            strftime(s, sizeof(s), "%H:%M:%S", &tmv);
+        else
+            strftime(s, sizeof(s), "%H:%M", &tmv);
+    } else {
         int hr = tmv.tm_hour % 12;
-        snprintf(s, sizeof(s), "%d:%02d:%02d %s", hr ? hr : 12, tmv.tm_min, tmv.tm_sec,
-                 tmv.tm_hour < 12 ? "AM" : "PM");
+        if (a->set.clock_seconds)
+            snprintf(s, sizeof(s), "%d:%02d:%02d %s", hr ? hr : 12, tmv.tm_min,
+                     tmv.tm_sec, tmv.tm_hour < 12 ? "AM" : "PM");
+        else
+            snprintf(s, sizeof(s), "%d:%02d %s", hr ? hr : 12, tmv.tm_min,
+                     tmv.tm_hour < 12 ? "AM" : "PM");
     }
     omni_client_text2(c, CARD_X + 18, y + 20, C_INK, s);
     strftime(s, sizeof(s), "%A, %B %d, %Y", &tmv);
@@ -599,6 +665,14 @@ static void page_time(struct app *a)
 
     row_card(a, y, 64, "24-hour clock", "Show the time as 17:30 instead of 5:30 PM");
     toggle(a, y + 21, a->set.clock24, T_CLOCK24);
+    y += 76;
+    row_card(a, y, 64, "Show seconds in the taskbar clock",
+             "Tick every second in the taskbar and here");
+    toggle(a, y + 21, a->set.clock_seconds, T_CLOCKSEC);
+    y += 76;
+    row_card(a, y, 64, "Show date in the taskbar",
+             "Show today's date beneath the time");
+    toggle(a, y + 21, a->set.taskbar_date, T_TASKDATE);
     y += 76;
     row_card(a, y, 52, "Language", NULL);
     right_text(a, y + 22, C_INK, "English (United States)");
@@ -800,6 +874,7 @@ static void draw(struct app *a)
     case PG_APPS:     page_apps(a); break;
     case PG_ACCOUNTS: page_accounts(a); break;
     case PG_TIME:     page_time(a); break;
+    case PG_NOTIFY:   page_notify(a); break;
     case PG_UPDATE:   page_update(a); break;
     default: break;
     }
@@ -889,11 +964,16 @@ static void activate(struct app *a, const struct zone *z, int dir)
         save(a);
         break;
     case Z_TOGGLE:
-        if (z->arg == T_CLOCK24)  a->set.clock24 = !a->set.clock24;
-        if (z->arg == T_AUTOUPD)  a->set.autoupdate = !a->set.autoupdate;
-        if (z->arg == T_SIGNIN)   a->set.signin = !a->set.signin;
+        if (z->arg == T_CLOCK24)   a->set.clock24 = !a->set.clock24;
+        if (z->arg == T_AUTOUPD)   a->set.autoupdate = !a->set.autoupdate;
+        if (z->arg == T_SIGNIN)    a->set.signin = !a->set.signin;
         if (z->arg == T_DESKICONS) a->set.desktop_icons = !a->set.desktop_icons;
-        if (z->arg == T_TRANSP)   a->set.transparency = !a->set.transparency;
+        if (z->arg == T_TRANSP)    a->set.transparency = !a->set.transparency;
+        if (z->arg == T_CLOCKSEC)  a->set.clock_seconds = !a->set.clock_seconds;
+        if (z->arg == T_TASKDATE)  a->set.taskbar_date = !a->set.taskbar_date;
+        if (z->arg == T_NOTIF)     a->set.notifications = !a->set.notifications;
+        if (z->arg == T_TRAYUPD)   a->set.tray_update = !a->set.tray_update;
+        if (z->arg == T_IDLELOCK)  a->set.idle_lock = !a->set.idle_lock;
         save(a);
         break;
     case Z_ALIGN:

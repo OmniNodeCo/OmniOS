@@ -32,6 +32,11 @@ struct omni_app_info {
     /* installed .omni apps (Start lists them after the catalog's) */
     const char     *arg;        /* path runs with this argument (the app) */
     const uint32_t *icon_px;    /* the app's 48 x 48 picture, or NULL    */
+    /* optional store listing details (NULL/0 = sensible defaults) */
+    const char *publisher;      /* maker, e.g. "OmniOS Team"             */
+    const char *version;        /* release label, e.g. "2.4.0"           */
+    int         rating;         /* average rating x 10 (0..50)           */
+    int         ratings;        /* number of ratings                     */
 };
 
 extern const struct omni_app_info omni_catalog[];

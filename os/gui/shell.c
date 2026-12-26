@@ -221,6 +221,11 @@ static const struct {
     { "Password",           "password account sign-in login user", "accounts", 'u' },
     { "Lock screen",        "lock screen sign-in login", "accounts", 'k' },
     { "Date & time",        "date time clock zone 24-hour", "time", 't' },
+    { "Clock seconds",      "clock seconds taskbar time live", "time", 't' },
+    { "Taskbar date",       "taskbar date clock time day calendar", "time", 't' },
+    { "Notifications",      "notifications banners alerts update toast", "notifications", 'U' },
+    { "Update tray icon",   "tray update icon taskbar notification", "notifications", 'U' },
+    { "Lock automatically", "lock automatically idle inactivity away timeout", "accounts", 'k' },
     { "Display",            "display screen resolution system memory processor about", "system", 'm' },
     { "Installed apps",     "apps installed programs uninstall remove", "apps", 'a' },
 };
@@ -880,15 +885,21 @@ static time_t g_toast_t;
 
 /* an update is available or downloaded (and isn't the one running: after
  * restarting into it, the status says "ready" until the updater notices) */
-static int upd_tray_on(void)
+static int upd_avail(void)
 {
     return (g_upd.state == UPD_READY || g_upd.state == UPD_AVAILABLE) &&
            g_upd.latest[0] && strcmp(g_upd.latest, g_upd.current) != 0;
 }
 
+/* ... and whether its tray icon is shown (Settings > Notifications) */
+static int upd_tray_on(void)
+{
+    return upd_avail() && g_set.tray_update;
+}
+
 static int upd_ready(void)
 {
-    return upd_tray_on() && g_upd.state == UPD_READY;
+    return upd_avail() && g_upd.state == UPD_READY;
 }
 
 /* one line for Quick Settings */
@@ -904,7 +915,7 @@ static void upd_summary(char *s, size_t n)
         localtime_r(&until, &tmv);
         strftime(mon, sizeof(mon), "%b", &tmv);
         snprintf(s, n, "Updates paused until %s %d", mon, tmv.tm_mday);
-    } else if (g_upd.state == UPD_AVAILABLE && upd_tray_on()) {
+    } else if (g_upd.state == UPD_AVAILABLE && upd_avail()) {
         snprintf(s, n, "OmniOS %s is available", g_upd.latest);
     } else if (g_upd.state == UPD_DOWNLOADING) {
         snprintf(s, n, "Downloading OmniOS %s: %d%%", g_upd.latest, g_upd.progress);
@@ -986,7 +997,7 @@ static int shell_poll_update(void)
 {
     char p[512], seen[48], old_latest[32];
     struct stat st;
-    int have, old_on = upd_tray_on(), old_state = g_upd.state;
+    int have, old_on = upd_avail(), old_state = g_upd.state;
 
     snprintf(p, sizeof(p), "%s/status", omni_update_dir());
     have = stat(p, &st) == 0;
@@ -999,7 +1010,7 @@ static int shell_poll_update(void)
     g_upd_size = have ? st.st_size : -1;
     snprintf(old_latest, sizeof(old_latest), "%s", g_upd.latest);
     omni_update_read(&g_upd);
-    if (upd_tray_on()) {
+    if (upd_avail()) {
         snprintf(seen, sizeof(seen), "%d:%s", g_upd.state, g_upd.latest);
         if (strcmp(seen, g_toast_seen) != 0) {      /* news: tell once */
             snprintf(g_toast_seen, sizeof(g_toast_seen), "%s", seen);
@@ -1009,7 +1020,7 @@ static int shell_poll_update(void)
     } else {
         g_toast_on = g_toast_pending = 0;   /* installed, failed, withdrawn */
     }
-    return old_on != upd_tray_on() || old_state != g_upd.state ||
+    return old_on != upd_avail() || old_state != g_upd.state ||
            strcmp(old_latest, g_upd.latest) != 0 || g_upd.state == UPD_DOWNLOADING;
 }
 
@@ -1280,17 +1291,29 @@ static void draw_taskbar(void)
                           0xffffff, g_cal_open ? 40 : 26);
         localtime_r(&t, &tmv);
         hr = tmv.tm_hour % 12;
-        if (g_set.clock24)
-            snprintf(tbuf, sizeof(tbuf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
-        else
+        if (g_set.clock24) {
+            if (g_set.clock_seconds)
+                snprintf(tbuf, sizeof(tbuf), "%02d:%02d:%02d",
+                         tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+            else
+                snprintf(tbuf, sizeof(tbuf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+        } else if (g_set.clock_seconds) {
+            snprintf(tbuf, sizeof(tbuf), "%d:%02d:%02d %s", hr ? hr : 12, tmv.tm_min,
+                     tmv.tm_sec, tmv.tm_hour < 12 ? "AM" : "PM");
+        } else {
             snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", hr ? hr : 12, tmv.tm_min,
                      tmv.tm_hour < 12 ? "AM" : "PM");
-        snprintf(dbuf, sizeof(dbuf), "%d/%d/%d", tmv.tm_mon + 1, tmv.tm_mday,
-                 tmv.tm_year + 1900);
+        }
         tw = th_text_width(tbuf);
-        dw = th_text_width(dbuf);
-        th_text(r, tbuf, r->w - 16 - tw, y + 10, TH_TEXT_LIGHT);
-        th_text(r, dbuf, r->w - 16 - dw, y + 26, TH_TEXT_DIM);
+        if (g_set.taskbar_date) {
+            snprintf(dbuf, sizeof(dbuf), "%d/%d/%d", tmv.tm_mon + 1, tmv.tm_mday,
+                     tmv.tm_year + 1900);
+            dw = th_text_width(dbuf);
+            th_text(r, tbuf, r->w - 16 - tw, y + 10, TH_TEXT_LIGHT);
+            th_text(r, dbuf, r->w - 16 - dw, y + 26, TH_TEXT_DIM);
+        } else {                            /* time only: centred in the tray */
+            th_text(r, tbuf, r->w - 16 - tw, y + (TASKBAR_H - 12) / 2, TH_TEXT_LIGHT);
+        }
     }
 
     /* the hovered icon's name, above it */
@@ -1388,7 +1411,7 @@ static int sm_recs(struct sm_rec *rc)
     if (upd_ready()) {
         rc[n].title = "Restart to update";
         snprintf(rc[n].sub, sizeof(rc[n].sub), "OmniOS %s is ready", g_upd.latest);
-    } else if (upd_tray_on()) {
+    } else if (upd_avail()) {
         rc[n].title = "Update available";
         snprintf(rc[n].sub, sizeof(rc[n].sub), "OmniOS %s", g_upd.latest);
     } else {
@@ -1558,7 +1581,7 @@ static void draw_menu(void)
                 th_text_clip(r, rc[i].title, rx + 46, ry + 12, TH_TEXT_LIGHT,
                              (g.w - 2 * SM_PAD) / 2 - 64);
                 th_text_clip(r, rc[i].sub, rx + 46, ry + 27,
-                             (i == 0 && upd_tray_on()) ? UPD_BADGE : TH_TEXT_DIM,
+                             (i == 0 && upd_avail()) ? UPD_BADGE : TH_TEXT_DIM,
                              (g.w - 2 * SM_PAD) / 2 - 64);
             }
         }
@@ -2996,9 +3019,9 @@ void omni_shell_run(void)
     int pfd_ci[OMNI_WM_MAX_CLI];         /* client -> pfds index, -1 none */
     int npoll;
     int nfds_dev, nfds;
-    int clock_last = -1, banner_last = 0;
+    int clock_last = -1, clock_sec_last = -1, banner_last = 0;
     time_t settings_checked = 0, net_checked = 0;
-    time_t last_rescan = 0;
+    time_t last_rescan = 0, last_activity = time(NULL);
 
     if (osfb_wait("/dev/fb0", 50, 200) < 0)
         omni_console_puts("desktop: no framebuffer\n");
@@ -3126,6 +3149,7 @@ void omni_shell_run(void)
         }
 
         while (omni_input_next(&e) == 0) {
+            last_activity = t;                       /* any input counts     */
             if (e.type == 2 || e.type == 4) {        /* pointer motion */
                 if (e.type == 2)
                     omni_shell_warp(e.dx, e.dy);
@@ -3176,6 +3200,14 @@ void omni_shell_run(void)
             if (shell_poll_update())            /* OmniOS Update news? */
                 need = 1;
         }
+        /* lock the desktop after a while without input, if asked to */
+        if (!g_set.idle_lock || g_locked) {
+            last_activity = t;
+        } else if (t - last_activity >= OMNI_IDLE_LOCK_SECS) {
+            shell_lock();
+            last_activity = t;
+            need = 1;
+        }
         if (t - net_checked >= 2) {             /* network status */
             struct omni_netinfo n;
             net_checked = t;
@@ -3184,7 +3216,12 @@ void omni_shell_run(void)
                 need = 1;
             g_net = n;
         }
-        if (g_toast_pending && !g_locked && !g_qs_open && !g_cal_open) {
+        if (!g_set.notifications) {             /* banners turned off */
+            if (g_toast_on || g_toast_pending) {
+                g_toast_on = g_toast_pending = 0;
+                need = 1;
+            }
+        } else if (g_toast_pending && !g_locked && !g_qs_open && !g_cal_open) {
             g_toast_pending = 0;
             g_toast_on = 1;
             g_toast_t = t;
@@ -3196,8 +3233,10 @@ void omni_shell_run(void)
             need = 1;
         }
         localtime_r(&t, &tmv);
-        if (tmv.tm_min != clock_last) {
+        if (tmv.tm_min != clock_last ||
+            (g_set.clock_seconds && tmv.tm_sec != clock_sec_last)) {
             clock_last = tmv.tm_min;
+            clock_sec_last = tmv.tm_sec;
             need = 1;
         }
         if (banner_on() != banner_last) {
