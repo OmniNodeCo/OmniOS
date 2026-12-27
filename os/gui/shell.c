@@ -61,7 +61,7 @@
 #define TB_TRAY_W     112       /* clock (opens the calendar)             */
 #define TB_NET_W      40        /* network (opens Quick Settings)         */
 #define TB_UPD_W      36        /* OmniOS Update, while there is news     */
-#define TB_PINS       5
+#define TB_PINS       4
 #define TB_MAX        (2 + TB_PINS + OMNI_WM_MAX_WIN)
 #define FLY_RAD       10        /* flyout corner radius                   */
 #define FLY_GAP       12        /* flyouts float this far above the bar   */
@@ -181,8 +181,8 @@ static int  g_desk_last = -1;       /* last clicked one, for double-clicks */
 static long long g_desk_last_ms;
 static unsigned g_showdesk;         /* Windows + D minimized these windows */
 
-/* taskbar pins, left to right (all system apps: always installed) */
-static const char *const g_pin_ids[TB_PINS] = { "files", "browser", "terminal", "store",
+/* taskbar pins, left to right (system apps: always in the image) */
+static const char *const g_pin_ids[TB_PINS] = { "files", "terminal", "store",
                                                  "settings" };
 static unsigned char g_pin_ok[TB_PINS];      /* in this image           */
 
@@ -303,6 +303,20 @@ static void omni_apps_scan(void)
     }
 }
 
+/* is an optional app available: in this image, or as $HOME/Apps/<id>.omni? */
+static int have_opt_app(const char *id, const char *path)
+{
+    char dir[512], pkg[600];
+
+    if (access(path, X_OK) == 0)
+        return 1;
+    if (!id)
+        return 0;
+    omni_pkg_user_dir(dir, sizeof(dir));
+    snprintf(pkg, sizeof(pkg), "%s/%s.omni", dir, id);
+    return access(pkg, R_OK) == 0;
+}
+
 static void menu_reload(void)
 {
     int i;
@@ -310,8 +324,6 @@ static void menu_reload(void)
     omni_apps_load(g_installed);
     g_menu_n = 0;
     for (i = 0; i < omni_catalog_n && g_menu_n < OMNI_CATALOG_MAX; i++) {
-        if (omni_app_store_pkg(&omni_catalog[i]))
-            continue;               /* installed ones are Apps/<id>.omni */
         if (!g_installed[i] || access(omni_catalog[i].path, X_OK) != 0)
             continue;               /* not installed, or not in this image */
         g_menu_app[g_menu_n++] = &omni_catalog[i];
@@ -373,12 +385,9 @@ static void sm_refresh(void)
         if (contains(g_setlinks[i].label, g_query) || contains(g_setlinks[i].keys, g_query))
             add_result(RES_SETTING, g_setlinks[i].label, "Settings",
                        "/usr/bin/omnios-settings", g_setlinks[i].page, g_setlinks[i].icon, 0);
-    for (i = 0; i < omni_catalog_n; i++) {
-        const struct omni_app_info *a = &omni_catalog[i];
-        if (!g_installed[i] && (contains(a->name, g_query) || contains(a->category, g_query)))
-            add_result(RES_STORE, a->name, "App Store", "/usr/bin/omnios-store", NULL,
-                       a->glyph, a->color);
-    }
+    /* the optional apps come from the App Store: one result opens it */
+    add_result(RES_STORE, "App Store", "Get more apps", "/usr/bin/omnios-store", NULL,
+               'A', 0x3b82f6);
 }
 
 /* the catalog app a window belongs to; an .omni app's windows (they
@@ -1456,10 +1465,8 @@ struct sm_rec {
 static int sm_recs(struct sm_rec *rc)
 {
     const char *settings = "/usr/bin/omnios-settings";
-    int n = 0, i, more = 0;
+    int n = 0;
 
-    for (i = 0; i < omni_catalog_n; i++)
-        more += !g_installed[i];
     memset(rc, 0, sizeof(*rc) * SM_REC_N);
     rc[n].icon = 'U';
     rc[n].path = settings;
@@ -1483,11 +1490,8 @@ static int sm_recs(struct sm_rec *rc)
     rc[n].icon = 'w';
     rc[n].path = settings;
     rc[n++].arg = "network";
-    rc[n].title = more ? "Get more apps" : "App Store";
-    if (more)
-        snprintf(rc[n].sub, sizeof(rc[n].sub), "%d more in the App Store", more);
-    else
-        snprintf(rc[n].sub, sizeof(rc[n].sub), "Every app is installed");
+    rc[n].title = "App Store";
+    snprintf(rc[n].sub, sizeof(rc[n].sub), "Get more apps for OmniOS");
     rc[n].icon = 'A';
     rc[n++].path = "/usr/bin/omnios-store";
     rc[n].title = "Personalize";
@@ -1825,7 +1829,7 @@ static void quick_links(int x, int top_y)
     close_flyouts();
     menu_reload();
     pop_begin(POP_QUICKLINK);
-    if (omni_app_find("taskmgr") >= 0 && g_installed[omni_app_find("taskmgr")])
+    if (have_opt_app("taskmgr", "/usr/bin/omnios-taskmgr"))
         pop_add("Task Manager", 'T', ACT_TASKMGR, 0);
     pop_add("Settings", 'G', ACT_SETTINGS, 0);
     pop_add("File Manager", 'F', ACT_FILES, 0);
@@ -2172,23 +2176,83 @@ static void cal_click(int k)
 /* desktop icons                                                      */
 /* ------------------------------------------------------------------ */
 
-static const struct {
+struct desk_icon {
     const char *label, *path;
     char icon;
     uint32_t color;
     const char *arg;                    /* what the app opens (NULL: its own) */
-} g_desk[] = {
-    { "This PC",     "/usr/bin/omnios-files",    'm', 0x38bdf8, "/" },
-    { "Browser",     "/usr/bin/omnios-browser",  'W', 0x0ea5e9, NULL },
-    { "OmniOS Code", "/usr/bin/omnios-code",     'K', 0x1e293b, NULL },
-    { "Terminal",    "/usr/bin/omnios-term",     '>', 0x10b981, NULL },
-    { "App Store",   "/usr/bin/omnios-store",    'A', 0xf59e0b, NULL },
-    { "Settings",    "/usr/bin/omnios-settings", 'G', 0x64748b, NULL },
+    const char *pkg;                    /* optional .omni app id, or NULL     */
 };
+
+static const struct desk_icon g_desk[] = {
+    { "This PC",     "/usr/bin/omnios-files",    'm', 0x38bdf8, "/",  NULL },
+    { "Browser",     "/usr/bin/omnios-browser",  'W', 0x0ea5e9, NULL, "browser" },
+    { "OmniOS Code", "/usr/bin/omnios-code",     'K', 0x1e293b, NULL, "code" },
+    { "Terminal",    "/usr/bin/omnios-term",     '>', 0x10b981, NULL, NULL },
+    { "App Store",   "/usr/bin/omnios-store",    'A', 0xf59e0b, NULL, NULL },
+    { "Settings",    "/usr/bin/omnios-settings", 'G', 0x64748b, NULL, NULL },
+};
+
+/* which icons are present (the optional ones are .omni apps from the App
+ * Store), the visible slot -> g_desk index map, and their package paths */
+static char g_desk_pkg[N_OF(g_desk)][600];
+static unsigned char g_desk_ok[N_OF(g_desk)];
+static int g_desk_map[N_OF(g_desk)];
+static int g_desk_vis;
+
+static void desk_refresh(void)
+{
+    char dir[512];
+    int i, n = 0;
+
+    omni_pkg_user_dir(dir, sizeof(dir));
+    for (i = 0; i < (int)N_OF(g_desk); i++) {
+        if (g_desk[i].pkg) {
+            snprintf(g_desk_pkg[i], sizeof(g_desk_pkg[i]), "%s/%s.omni", dir,
+                     g_desk[i].pkg);
+            g_desk_ok[i] = (unsigned char)have_opt_app(g_desk[i].pkg, g_desk[i].path);
+        } else {
+            g_desk_pkg[i][0] = '\0';
+            g_desk_ok[i] = (unsigned char)(access(g_desk[i].path, X_OK) == 0);
+        }
+        if (g_desk_ok[i])
+            g_desk_map[n++] = i;
+    }
+    g_desk_vis = n;
+}
+
+/* where a visible desktop icon launches from: its binary, or omx for a
+ * package that is not part of the image */
+static void desk_launch(int slot, const char **path, const char **arg)
+{
+    int i;
+
+    *path = NULL;
+    *arg = NULL;
+    if (slot < 0 || slot >= g_desk_vis)
+        return;
+    i = g_desk_map[slot];
+    if (g_desk[i].pkg && access(g_desk[i].path, X_OK) != 0) {
+        *path = "/usr/bin/omx";
+        *arg = g_desk_pkg[i];
+    } else {
+        *path = g_desk[i].path;
+        *arg = g_desk[i].arg;
+    }
+}
+
+static void desk_run(int slot)
+{
+    const char *path, *arg;
+
+    desk_launch(slot, &path, &arg);
+    if (path)
+        run_app(path, arg);
+}
 
 static int desk_n(void)
 {
-    return g_set.desktop_icons ? N_OF(g_desk) : 0;
+    return g_set.desktop_icons ? g_desk_vis : 0;
 }
 
 /* top-left, in columns */
@@ -2220,31 +2284,34 @@ static void draw_desktop_icons(struct raster *r)
     int i, cx, cy, n = desk_n();
 
     for (i = 0; i < n; i++) {
+        const struct desk_icon *d = &g_desk[g_desk_map[i]];
         desk_cell(i, &cx, &cy);
         if (i == g_desk_sel) {                  /* selected: translucent blue */
             th_round_rect(r, cx, cy, DESK_W, DESK_H - 6, 6, 0xffffff, 56);
             th_round_rect(r, cx + 1, cy + 1, DESK_W - 2, DESK_H - 8, 5, 0x4f86e6, 96);
         }
-        th_icon(r, cx + (DESK_W - DESK_ICON) / 2, cy + 8, DESK_ICON, g_desk[i].color,
-                g_desk[i].icon);
-        text_mid(r, g_desk[i].label, cx + DESK_W / 2 + 1, cy + 62, 0x000000, DESK_W - 4);
-        text_mid(r, g_desk[i].label, cx + DESK_W / 2, cy + 61, 0xffffff, DESK_W - 4);
+        th_icon(r, cx + (DESK_W - DESK_ICON) / 2, cy + 8, DESK_ICON, d->color,
+                d->icon);
+        text_mid(r, d->label, cx + DESK_W / 2 + 1, cy + 62, 0x000000, DESK_W - 4);
+        text_mid(r, d->label, cx + DESK_W / 2, cy + 61, 0xffffff, DESK_W - 4);
     }
 }
 
 /* the hover highlight of one desktop icon, over the base scene */
 static void draw_desktop_hover(int i)
 {
+    const struct desk_icon *d;
     int cx, cy;
 
     if (i < 0 || i >= desk_n() || i == g_desk_sel)
         return;
+    d = &g_desk[g_desk_map[i]];
     desk_cell(i, &cx, &cy);
     th_round_rect(&g_screen, cx, cy, DESK_W, DESK_H - 6, 6, 0xffffff, 34);
     th_icon(&g_screen, cx + (DESK_W - DESK_ICON) / 2, cy + 8, DESK_ICON,
-            g_desk[i].color, g_desk[i].icon);
-    text_mid(&g_screen, g_desk[i].label, cx + DESK_W / 2 + 1, cy + 62, 0x000000, DESK_W - 4);
-    text_mid(&g_screen, g_desk[i].label, cx + DESK_W / 2, cy + 61, 0xffffff, DESK_W - 4);
+            d->color, d->icon);
+    text_mid(&g_screen, d->label, cx + DESK_W / 2 + 1, cy + 62, 0x000000, DESK_W - 4);
+    text_mid(&g_screen, d->label, cx + DESK_W / 2, cy + 61, 0xffffff, DESK_W - 4);
 }
 
 /* a desktop icon's hover highlight may only be painted directly when no
@@ -2279,9 +2346,8 @@ static int desk_click(int x, int y, int btn)
         g_desk_sel = i;
         pop_begin(POP_DESKTOP);
         if (i >= 0) {
-            g_pop.path = g_desk[i].path;
-            g_pop.arg = g_desk[i].arg;
-            pop_add("Open", g_desk[i].icon, ACT_OPEN, 0);
+            desk_launch(i, &g_pop.path, &g_pop.arg);
+            pop_add("Open", g_desk[g_desk_map[i]].icon, ACT_OPEN, 0);
         } else {
             pop_add("Personalize", 'p', ACT_PERSONALIZE, 0);
             pop_add("Display settings", 'm', ACT_DISPLAY, 0);
@@ -2299,7 +2365,7 @@ static int desk_click(int x, int y, int btn)
         return 0;                               /* the wm unfocuses windows */
     }
     if (i == g_desk_last && t - g_desk_last_ms <= DCLICK_MS) {
-        run_app(g_desk[i].path, g_desk[i].arg);  /* double-click: open */
+        desk_run(i);                             /* double-click: open */
         g_desk_last = -1;
     } else {
         g_desk_last = i;
@@ -2322,7 +2388,7 @@ static int desk_key(int code, int pressed)
     case OMNI_KEY_ENTER:
     case OMNI_KEY_KPENTER:
         if (pressed == 1)
-            run_app(g_desk[g_desk_sel].path, g_desk[g_desk_sel].arg);
+            desk_run(g_desk_sel);
         return 1;
     case OMNI_KEY_UP:
         g_desk_sel = g_desk_sel > 0 ? g_desk_sel - 1 : 0;
@@ -3367,6 +3433,7 @@ static int shell_display_init(struct raster dev)
             g_pin_ok[k] = i >= 0 && access(omni_catalog[i].path, X_OK) == 0;
         }
     }
+    desk_refresh();
     menu_reload();
     omni_net_read(&g_net);
 
@@ -3402,7 +3469,7 @@ void omni_shell_run(void)
     int npoll;
     int nfds_dev, nfds;
     int clock_last = -1, clock_sec_last = -1, banner_last = 0;
-    time_t settings_checked = 0, net_checked = 0;
+    time_t settings_checked = 0, net_checked = 0, desk_checked = 0;
     time_t last_rescan = 0, last_activity = time(NULL);
     long long last_house = 0;
     int input_since_house = 0;
@@ -3501,6 +3568,19 @@ void omni_shell_run(void)
              * as zombies until the next launch */
             while (waitpid(-1, NULL, WNOHANG) > 0)
                 ;
+
+            if (ht != desk_checked) {           /* optional app installed? */
+                int vis_before = g_desk_vis;
+                desk_checked = ht;
+                desk_refresh();
+                if (g_desk_vis != vis_before) {
+                    g_desk_sel = g_desk_last = -1;
+                    if (!g_locked && g_hover >= HV_DESK &&
+                        g_hover < HV_DESK + (int)N_OF(g_desk))
+                        g_hover = 0;
+                    need = 1;
+                }
+            }
 
             if (ht != settings_checked) {       /* Settings app saved? */
                 settings_checked = ht;

@@ -1,15 +1,14 @@
 /*
  * OmniOS — os/gui/catalog.h
  *
- * The app catalog: every app OmniOS ships, and which of them are
- * installed. Shared by the desktop shell (the Start menu lists the
- * installed apps) and the App Store (which installs and removes them).
+ * The system app catalog: the apps that are part of the OmniOS image.
+ * Shared by the desktop shell (Start lists installed apps) and Settings.
  *
- * Core apps are part of the image; the App Store also offers apps that
- * are not: those are native .omni packages downloaded from GitHub into
- * the user's Apps folder (see omni_app_store_pkg()). The installed set
- * is kept in OMNI_APPS_STATE, one app id per line; without that file the
- * preinstalled defaults apply. System apps are always installed.
+ * Everything else (Browser, OmniOS Code, Text Editor, Calculator,
+ * Task Manager, games...) is an optional .omni package published on
+ * GitHub, listed and downloaded by the App Store's catalog.txt into the
+ * user's Apps folder and run through omx. The catalog entries are system
+ * apps and always installed; the installed set is kept in OMNI_APPS_STATE.
  */
 #ifndef OMNI_OS_GUI_CATALOG_H
 #define OMNI_OS_GUI_CATALOG_H

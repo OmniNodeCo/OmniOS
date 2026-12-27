@@ -100,7 +100,8 @@ $(OUTDIR)/omnios-snake: apps/snake.o gui/client.o gui/protocol.o
 
 $(OUTDIR)/omnios-settings: apps/settings.o gui/settings.o gui/account.o \
 		gui/updstat.o gui/netinfo.o gui/catalog.o gui/client.o gui/protocol.o \
-		gui/theme.o gui/scenes.o gui/icons.o gui/font.o lib/raster.o lib/canvas.o
+		gui/omnipkg.o gui/theme.o gui/scenes.o gui/icons.o gui/font.o \
+		lib/raster.o lib/canvas.o
 	@mkdir -p $(OUTDIR)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
@@ -186,7 +187,7 @@ gui/settings.o: gui/settings.h
 gui/account.o: gui/account.h
 gui/updstat.o: gui/updstat.h
 gui/netinfo.o: gui/netinfo.h
-apps/settings.o: gui/settings.h gui/account.h gui/updstat.h gui/netinfo.h gui/catalog.h gui/client.h gui/wm.h gui/theme.h
+apps/settings.o: gui/settings.h gui/account.h gui/updstat.h gui/netinfo.h gui/catalog.h gui/client.h gui/wm.h gui/theme.h gui/omnipkg.h
 apps/update.o: gui/updstat.h gui/settings.h gui/catalog.h lib/sha256.h
 lib/sha256.o: lib/sha256.h
 gui/wm.o: gui/wm.h gui/protocol.h gui/theme.h

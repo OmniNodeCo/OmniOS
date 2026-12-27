@@ -1,7 +1,13 @@
 /*
  * OmniOS — os/gui/catalog.c
  *
- * App catalog + installed-app state (see catalog.h).
+ * System app catalog + installed-app state (see catalog.h).
+ *
+ * Only the apps that are part of the OmniOS image live here. Everything
+ * else (the Browser, OmniOS Code, Text Editor, Calculator, System Info,
+ * Task Manager, Clock, Calendar and the games) is published as an .omni
+ * package by tools/make-store.py and listed by the App Store's catalog.txt
+ * fetched from GitHub.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -15,11 +21,8 @@
 
 #include "catalog.h"
 
-/* Start menu order. The last four fields are the store listing (publisher,
- * version, rating x 10, ratings); 0/NULL fall back to generic values.
- * The apps that are neither system nor preinstalled are the App Store's
- * .omni packages (tools/make-store.py, path = their binary before
- * packing): installed, they live in the user's Apps folder as <id>.omni. */
+/* The last four fields are listing details (publisher, version, rating x 10,
+ * ratings); system apps are always installed and cannot be removed. */
 const struct omni_app_info omni_catalog[] = {
     { "terminal", "Terminal",     "/usr/bin/omnios-term",    "System",
       "Command line with a real shell (ash).",                 1, 1, 0x334155, '>', NULL, NULL,
@@ -30,42 +33,6 @@ const struct omni_app_info omni_catalog[] = {
     { "settings", "Settings",     "/usr/bin/omnios-settings", "System",
       "Personalize OmniOS, manage your account and updates.",  1, 1, 0x64748b, 'G', NULL, NULL,
       "OmniOS Team", "2026.4.2", 44, 97 },
-    { "browser",  "Browser",      "/usr/bin/omnios-browser", "Internet",
-      "Browse the web: tabs, search, favorites and downloads.", 0, 1, 0x0ea5e9, 'W', NULL, NULL,
-      "Omni Labs", "2.6.0", 43, 142 },
-    { "code",     "OmniOS Code",  "/usr/bin/omnios-code",    "Developer",
-      "Write your own OmniOS programs, run them and build .omx apps.", 0, 1, 0x1e293b, 'K', NULL, NULL,
-      "Omni Labs", "1.9.3", 47, 86 },
-    { "edit",     "Text Editor",  "/usr/bin/omnios-edit",    "Productivity",
-      "Write and edit plain text.",                            0, 1, 0x0ea5e9, 'E', NULL, NULL,
-      "Omni Labs", "2.1.0", 42, 54 },
-    { "calc",     "Calculator",   "/usr/bin/omnios-calc",    "Utilities",
-      "A four-function calculator.",                           0, 1, 0x10b981, '+', NULL, NULL,
-      "OmniOS Team", "3.0.4", 46, 203 },
-    { "sysinfo",  "System Info",  "/usr/bin/omnios-sysinfo", "Utilities",
-      "Memory, uptime and CPU at a glance.",                   0, 1, 0x64748b, 'i', NULL, NULL,
-      "OmniOS Team", "2.4.0", 41, 41 },
-    { "taskmgr",  "Task Manager", "/usr/bin/omnios-taskmgr", "Utilities",
-      "See what's running, CPU and memory, and end tasks.",    0, 0, 0x14b8a6, 'T', NULL, NULL,
-      "OmniOS Team", "2.2.0", 45, 112 },
-    { "clock",    "Clock",        "/usr/bin/omnios-clock",   "Utilities",
-      "A big digital clock with today's date.",                0, 0, 0x6366f1, 'C', NULL, NULL,
-      "Omni Labs", "1.8.0", 44, 76 },
-    { "calendar", "Calendar",     "/usr/bin/omnios-calendar", "Productivity",
-      "Browse the months; today is always highlighted.",       0, 0, 0xef4444, 'D', NULL, NULL,
-      "Omni Labs", "1.7.2", 43, 59 },
-    { "snake",    "Snake",        "/usr/bin/omnios-snake",   "Games",
-      "The classic: eat, grow, and don't bite your tail.",     0, 0, 0x22c55e, 'S', NULL, NULL,
-      "Omni Games", "2.0.0", 48, 331 },
-    { "mines",    "Minesweeper",  "/usr/bin/omnios-mines",   "Games",
-      "Clear the field without setting off a mine.",           0, 0, 0x64748b, '*', NULL, NULL,
-      "Omni Games", "2.3.1", 46, 245 },
-    { "2048",     "2048",         "/usr/bin/omnios-2048",    "Games",
-      "Slide the tiles, merge the numbers, reach 2048.",       0, 0, 0xedc22e, '2', NULL, NULL,
-      "Omni Games", "1.5.0", 47, 412 },
-    { "tictactoe", "Tic-Tac-Toe", "/usr/bin/omnios-tictactoe", "Games",
-      "Three in a row, against the computer or a friend.",     0, 0, 0xec4899, 'X', NULL, NULL,
-      "Omni Games", "1.2.1", 42, 156 },
     { "defender", "OmniOS Defender", "/usr/bin/omnios-defender", "System",
       "Antivirus: scans, quarantine and real-time protection.", 1, 1, 0x1d4ed8, 'V', NULL, NULL,
       "OmniOS Security", "2026.4.2", 45, 88 },

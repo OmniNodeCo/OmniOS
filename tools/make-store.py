@@ -3,13 +3,21 @@
 OmniOS App Store packages.
 
 Packs the apps the App Store offers - the ones that are not part of the
-OmniOS image itself (Task Manager, Clock, Calendar and the games) - into
-sealed .omni files with native code in a BIN chunk (see os/gui/omnipkg.h).
+OmniOS image itself (Browser, OmniOS Code, Text Editor, Calculator, System
+Info, Task Manager, Clock, Calendar and the games) - into sealed .omni
+files with native code in a BIN chunk (see os/gui/omnipkg.h).
 Every release publishes them on GitHub next to the ISO:
 
     https://github.com/<owner>/<repo>/releases/latest/download/<id>.omni
 
-The App Store downloads <id>.omni from there when the user clicks Get
+It also writes catalog.txt: one tab-separated line per app (id, name,
+category, author, version, glyph, colour, description). The App Store
+fetches it from the same place, so its listings live in the repository's
+release assets instead of being embedded in the image:
+
+    https://github.com/<owner>/<repo>/releases/latest/download/catalog.txt
+
+The App Store downloads <id>.omni when the user clicks Get
 (os/apps/store.c); /etc/omnios-store.conf in the image says where
 (OMNI_STORE_URL / OMNI_STORE_CONF override it).
 
@@ -26,8 +34,18 @@ OS_BIN = os.path.abspath(os.environ.get("OS_BIN", os.path.join(REPO, "build", "i
 OUT = os.path.abspath(os.environ.get("STORE_OUT", os.path.join(REPO, "build", "out", "store")))
 
 # id, binary, name, icon, colour, author, version, category, description
-# (the same listing as os/gui/catalog.c; the file name is <id>.omni)
+# (the file name is <id>.omni; the listing is published in catalog.txt)
 APPS = [
+    ("browser", "omnios-browser", "Browser", "W", "#0ea5e9", "Omni Labs",
+     "2.6.0", "Internet", "Browse the web: tabs, search, favorites and downloads."),
+    ("code", "omnios-code", "OmniOS Code", "K", "#1e293b", "Omni Labs",
+     "1.9.3", "Developer", "Write your own OmniOS programs, run them and build .omx apps."),
+    ("edit", "omnios-edit", "Text Editor", "E", "#0ea5e9", "Omni Labs",
+     "2.1.0", "Productivity", "Write and edit plain text."),
+    ("calc", "omnios-calc", "Calculator", "+", "#10b981", "OmniOS Team",
+     "3.0.4", "Utilities", "A four-function calculator."),
+    ("sysinfo", "omnios-sysinfo", "System Info", "i", "#64748b", "OmniOS Team",
+     "2.4.0", "Utilities", "Memory, uptime and CPU at a glance."),
     ("taskmgr", "omnios-taskmgr", "Task Manager", "T", "#14b8a6", "OmniOS Team",
      "2.2.0", "Utilities", "See what's running, CPU and memory, and end tasks."),
     ("clock", "omnios-clock", "Clock", "C", "#6366f1", "Omni Labs",
@@ -45,6 +63,11 @@ APPS = [
 ]
 
 
+def field(s):
+    """One catalog field: tabs and line breaks would break the format."""
+    return " ".join(str(s).replace("\t", " ").splitlines()).strip()
+
+
 def main():
     runner = os.path.join(OS_BIN, "omx")
     if not os.path.exists(runner):
@@ -53,6 +76,7 @@ def main():
         return 0
     os.makedirs(OUT, exist_ok=True)
     packed = failed = 0
+    listing = []
     for aid, binary, name, icon, color, author, version, category, desc in APPS:
         src = os.path.join(OS_BIN, binary)
         if not os.path.exists(src):
@@ -72,6 +96,14 @@ def main():
             failed += 1
             continue
         packed += 1
+        listing.append([aid, name, category, author, version, icon, color, desc])
+    catalog = os.path.join(OUT, "catalog.txt")
+    if listing:
+        with open(catalog, "w", encoding="utf-8", newline="\n") as f:
+            f.write("# OmniOS App Store catalog: id, name, category, author, "
+                    "version, glyph, colour, description\n")
+            for row in listing:
+                f.write("\t".join(field(v) for v in row) + "\n")
     print("make-store: packed %d app%s into %s"
           % (packed, "" if packed == 1 else "s", OUT))
     return 1 if failed else 0

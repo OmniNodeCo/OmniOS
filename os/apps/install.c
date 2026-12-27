@@ -68,18 +68,26 @@
 #define ESP_LABEL  "OMNIOS_ESP"
 #define ESP_MIB    128
 
-#define C_BG     0xff0f172a
-#define C_PANEL  0xff1e293b
-#define C_CARD   0xfff8fafc
-#define C_INK    0xff0f172a
-#define C_DIM    0xff64748b
-#define C_TEXT   0xffe2e8f0
-#define C_MUTED  0xff94a3b8
-#define C_BLUE   0xff2563eb
-#define C_BLUE_H 0xff1d4ed8
-#define C_GREEN  0xff16a34a
-#define C_RED    0xffdc2626
-#define C_BORDER 0xffcbd5e1
+/* light Windows 11-style Setup palette (plain 0xRRGGBB) */
+#define C_BG_TOP   0xeaf2fc
+#define C_BG_BOT   0xf6f9fd
+#define C_CARD     0xffffff
+#define C_CARD_BD  0xdde4ee
+#define C_INK      0x1b1f24
+#define C_DIM      0x5f6b7a
+#define C_TEXT     0x1f2937
+#define C_MUTE     0x7c8796
+#define C_BLUE     0x0067c0
+#define C_BLUE_H   0x005a9e
+#define C_BLUE_SOFT 0xdbeafe
+#define C_GREEN    0x107c10
+#define C_RED      0xc42b1c
+#define C_RED_H    0xa32618
+#define C_RED_SOFT 0xfdf2f1
+#define C_RED_LINE 0xf3c6c1
+#define C_RULE     0xe6eaf0
+#define C_DISC_OFF 0xdde3ec
+#define C_FIELD    0xf2f6fb
 
 struct disk_info {
     char name[32];
@@ -904,7 +912,7 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
-/* tiny framebuffer GUI                                               */
+/* framebuffer GUI: a modern, light Windows 11-style Setup            */
 /* ------------------------------------------------------------------ */
 
 static struct osfb g_fb;
@@ -916,10 +924,115 @@ static void fill(int x, int y, int w, int h, uint32_t c)
     raster_fill(&g_r, x, y, w, h, c);
 }
 
-static void box(int x, int y, int w, int h, uint32_t fillc, uint32_t border)
+/* filled rounded rectangle */
+static void rrect(int x, int y, int w, int h, int r, uint32_t c)
 {
-    fill(x, y, w, h, border);
-    fill(x + 1, y + 1, w - 2, h - 2, fillc);
+    int yy;
+
+    if (w <= 0 || h <= 0)
+        return;
+    if (r < 0)
+        r = 0;
+    if (r > w / 2)
+        r = w / 2;
+    if (r > h / 2)
+        r = h / 2;
+    if (r == 0) {
+        fill(x, y, w, h, c);
+        return;
+    }
+    for (yy = 0; yy < h; yy++) {
+        int row = yy < h - yy - 1 ? yy : h - 1 - yy;
+        int inset = 0;
+        if (row < r) {
+            int dy = r - row;
+            while (inset < r && (r - inset) * (r - inset) + dy * dy > r * r)
+                inset++;
+        }
+        fill(x + inset, y + yy, w - 2 * inset, 1, c);
+    }
+}
+
+/* rounded rectangle with a (t-pixel, at least 1) border */
+static void rbox(int x, int y, int w, int h, int r, int t, uint32_t fillc,
+                 uint32_t border)
+{
+    rrect(x, y, w, h, r, border);
+    if (t < 1)
+        t = 1;
+    if (w > 2 * t && h > 2 * t) {
+        int ir = r - t;
+        if (ir < 0)
+            ir = 0;
+        rrect(x + t, y + t, w - 2 * t, h - 2 * t, ir, fillc);
+    }
+}
+
+/* filled circle of radius r (about 2r - 1 pixels across) */
+static void disc(int cx, int cy, int r, uint32_t c)
+{
+    int dy;
+
+    if (r <= 0)
+        return;
+    for (dy = -r + 1; dy <= r - 1; dy++) {
+        int dx = 0;
+        while (dx * dx + dy * dy < r * r)
+            dx++;
+        fill(cx - dx + 1, cy + dy, dx * 2 - 1, 1, c);
+    }
+}
+
+/* 1-pixel Bresenham line */
+static void line(int x0, int y0, int x1, int y1, uint32_t c)
+{
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int dy = y1 > y0 ? y1 - y0 : y0 - y1;
+    int sx = x0 < x1 ? 1 : -1;
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx - dy;
+
+    for (;;) {
+        fill(x0, y0, 1, 1, c);
+        if (x0 == x1 && y0 == y1)
+            break;
+        {
+            int e2 = 2 * err;
+            if (e2 > -dy) {
+                err -= dy;
+                x0 += sx;
+            }
+            if (e2 < dx) {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+}
+
+/* a thick line: drawn t times side by side */
+static void line_t(int x0, int y0, int x1, int y1, int t, uint32_t c)
+{
+    int i, j;
+
+    if (t < 1)
+        t = 1;
+    for (j = 0; j < t; j++)
+        for (i = 0; i < t; i++)
+            line(x0 + i - t / 2, y0 + j - t / 2,
+                 x1 + i - t / 2, y1 + j - t / 2, c);
+}
+
+static void draw_check(int cx, int cy, int s, int t, uint32_t c)
+{
+    line_t(cx - s, cy, cx - s / 3, cy + s * 2 / 3, t, c);
+    line_t(cx - s / 3, cy + s * 2 / 3, cx + s, cy - s * 2 / 3, t, c);
+}
+
+static void draw_cross(int cx, int cy, int s, int t, uint32_t c)
+{
+    line_t(cx - s, cy - s, cx + s, cy + s, t, c);
+    line_t(cx + s, cy - s, cx - s, cy + s, t, c);
 }
 
 static int text_w(const char *s, int scale)
@@ -930,6 +1043,7 @@ static int text_w(const char *s, int scale)
 static void text(int x, int y, const char *s, int scale, uint32_t c)
 {
     int x0 = x;
+
     for (; *s; s++) {
         const unsigned char *gl;
         int gx, gy;
@@ -954,6 +1068,105 @@ static void text_center(int cx, int y, const char *s, int scale, uint32_t c)
     text(cx - text_w(s, scale) / 2, y, s, scale, c);
 }
 
+static void text_right(int rx, int y, const char *s, int scale, uint32_t c)
+{
+    text(rx - text_w(s, scale), y, s, scale, c);
+}
+
+/* draw s at the largest scale (up to pref) that fits in w pixels */
+static void text_fit(int x, int y, int w, const char *s, int pref, uint32_t c)
+{
+    int sc = pref;
+
+    if (w < 8)
+        w = 8;
+    while (sc > 1 && text_w(s, sc) > w)
+        sc--;
+    text(x, y, s, sc, c);
+}
+
+static int vtext_y(int y, int h, int scale)
+{
+    return y + (h - 8 * scale) / 2;
+}
+
+/* copy at most maxc characters of s, ending in ".." when cut */
+static void fit_copy(char *out, size_t on, const char *s, int maxc)
+{
+    int n = (int)strlen(s);
+
+    if (maxc < 1)
+        maxc = 1;
+    if (n <= maxc)
+        snprintf(out, on, "%s", s);
+    else if (maxc <= 2)
+        snprintf(out, on, "%.*s", maxc, s);
+    else
+        snprintf(out, on, "%.*s..", maxc - 2, s);
+}
+
+/* how many characters of s go on the next wrapped line (maxc wide) */
+static int wrap_take(const char *s, int maxc)
+{
+    int len = (int)strlen(s), take;
+
+    if (len <= maxc)
+        return len;
+    take = maxc;
+    while (take > 0 && s[take] != ' ')
+        take--;
+    if (take <= 0)
+        take = maxc;
+    return take;
+}
+
+/* word-wrapped text; returns the number of lines drawn */
+static int wrap_text(int x, int y, int w, const char *s, int scale, int line_h,
+                     uint32_t c, int max_lines)
+{
+    int lines = 0, maxc = w / (8 * scale);
+
+    if (maxc < 1)
+        maxc = 1;
+    while (*s && lines < max_lines) {
+        int take = wrap_take(s, maxc);
+        char buf[256];
+        int n = take > (int)sizeof(buf) - 1 ? (int)sizeof(buf) - 1 : take;
+
+        memcpy(buf, s, (size_t)n);
+        buf[n] = '\0';
+        while (n > 0 && buf[n - 1] == ' ')
+            buf[--n] = '\0';
+        text(x, y, buf, scale, c);
+        y += line_h;
+        lines++;
+        if (take >= (int)strlen(s))
+            break;
+        s += take;
+        while (*s == ' ')
+            s++;
+    }
+    return lines;
+}
+
+static int wrap_count(const char *s, int w, int scale)
+{
+    int lines = 0, maxc = w / (8 * scale);
+
+    if (maxc < 1)
+        maxc = 1;
+    while (*s) {
+        int take = wrap_take(s, maxc);
+        lines++;
+        if (take >= (int)strlen(s))
+            break;
+        s += take;
+        while (*s == ' ')
+            s++;
+    }
+    return lines;
+}
+
 static void fmt_gb(char *out, size_t n, unsigned long long bytes)
 {
     unsigned long long gb10 = bytes / 1000000000ULL;
@@ -968,173 +1181,707 @@ static int hit(int px, int py, int x, int y, int w, int h)
     return px >= x && py >= y && px < x + w && py < y + h;
 }
 
+/* the mouse pointer: a crisp arrow with a dark outline */
+static const char *const g_cursor_rows[] = {
+    "X...........",
+    "XX..........",
+    "XWX.........",
+    "XWWX........",
+    "XWWWX.......",
+    "XWWWWX......",
+    "XWWWWWX.....",
+    "XWWWWWWX....",
+    "XWWWWWWWX...",
+    "XWWWWWWWWX..",
+    "XWWWWWWWWWX.",
+    "XWWWWWWWWWWX",
+    "XWWWWWXXXXXX",
+    "XWWXWWX.....",
+    "XWX.XWWX....",
+    "XX..XWWX....",
+    "X....XWWX...",
+    ".....XWWX...",
+    "......XX....",
+};
+
+static void draw_cursor(int x, int y)
+{
+    int r, c;
+
+    for (r = 0; r < (int)(sizeof(g_cursor_rows) / sizeof(g_cursor_rows[0])); r++) {
+        const char *row = g_cursor_rows[r];
+        for (c = 0; row[c]; c++) {
+            if (row[c] == 'X')
+                fill(x + c, y + r, 1, 1, 0x101418);
+            else if (row[c] == 'W')
+                fill(x + c, y + r, 1, 1, 0xffffff);
+        }
+    }
+}
+
 enum { ST_PICK, ST_CONFIRM, ST_BUSY, ST_DONE, ST_FAIL };
 static int g_state = ST_PICK;
 static struct disk_info g_disks[MAX_DISKS];
-static int g_ndisks, g_sel;
+static int g_ndisks, g_sel, g_disk_top;
 static int g_px, g_py, g_moved;
 static char g_msg[256];
 static int g_progress;
 
-/* button geometry, recomputed in render and click handling */
-static void buttons(int state, int *bx, int *by, int *bw, int *bh, int *n)
+/* all clickable geometry, shared by rendering and hit-testing */
+struct layout {
+    int card_x, card_y, card_w, card_h;
+    int body_x, body_y, body_w, body_h;
+    int foot_y, foot_h;
+    int stepper_y;
+    int bx[2], by[2], bw[2], bh, bn;    /* footer buttons                 */
+    int disk_x, disk_y, disk_w, disk_h, disk_step, disk_vis;
+    int sum_x, sum_y, sum_w, sum_h;     /* Pick page summary card         */
+    int btn_hot, disk_hot;              /* hovered button / disk, or -1   */
+};
+static struct layout g_lay;
+
+static const char *btn_label(int state, int idx)
 {
-    int w = g_sw, y = g_sh - 84;
-    if (state == ST_PICK) {
-        *bw = 190; *bh = 44;
-        bx[0] = w / 2 - 200; by[0] = y; bx[1] = w / 2 + 10; by[1] = y;
-        *n = 2;
-    } else if (state == ST_CONFIRM) {
-        *bw = 230; *bh = 44;
-        bx[0] = w / 2 - 245; by[0] = y; bx[1] = w / 2 + 15; by[1] = y;
-        *n = 2;
-    } else if (state == ST_DONE) {
-        *bw = 190; *bh = 44;
-        bx[0] = w / 2 - 200; by[0] = y; bx[1] = w / 2 + 10; by[1] = y;
-        *n = 2;
-    } else if (state == ST_FAIL) {
-        *bw = 190; *bh = 44;
-        bx[0] = w / 2 - 95; by[0] = y; bx[1] = 0; by[1] = y;
-        *n = 1;
-    } else {
-        *n = 0;
+    if (state == ST_PICK)
+        return idx == 0 ? "Try OmniOS" : "Install OmniOS";
+    if (state == ST_CONFIRM)
+        return idx == 0 ? "Back" : "Erase disk and install";
+    if (state == ST_DONE)
+        return idx == 0 ? "Close" : "Restart now";
+    if (state == ST_FAIL)
+        return "Close";
+    return "";
+}
+
+static int btn_count(int state)
+{
+    if (state == ST_BUSY)
+        return 0;
+    if (state == ST_FAIL)
+        return 1;
+    return 2;
+}
+
+static void layout(void)
+{
+    int margin = g_sw < 900 ? 16 : 32;
+    int cw, ch, pad, right, i, avail;
+
+    cw = g_sw - 2 * margin;
+    if (cw > 920)
+        cw = 920;
+    if (cw < 320)
+        cw = g_sw;
+    ch = g_sh - 2 * margin;
+    if (ch > 600)
+        ch = 600;
+    if (ch < 320)
+        ch = g_sh;
+
+    memset(&g_lay, 0, sizeof(g_lay));
+    g_lay.card_x = (g_sw - cw) / 2;
+    g_lay.card_y = (g_sh - ch) / 2;
+    g_lay.card_w = cw;
+    g_lay.card_h = ch;
+    pad = cw < 640 ? 22 : 32;
+    g_lay.body_x = g_lay.card_x + pad;
+    g_lay.body_w = cw - 2 * pad;
+    g_lay.foot_h = 66;
+    g_lay.foot_y = g_lay.card_y + ch - g_lay.foot_h;
+    g_lay.stepper_y = g_lay.card_y + 100;
+    g_lay.body_y = g_lay.card_y + 166;
+    g_lay.body_h = g_lay.foot_y - g_lay.body_y - 8;
+    if (g_lay.body_h < 120)
+        g_lay.body_h = 120;
+
+    /* footer buttons, right aligned; index 1 is the primary action */
+    g_lay.bn = btn_count(g_state);
+    g_lay.bh = 40;
+    right = g_lay.card_x + cw - pad;
+    for (i = g_lay.bn - 1; i >= 0; i--) {
+        const char *lbl = btn_label(g_state, i);
+        g_lay.bw[i] = text_w(lbl, 2) + 44;
+        if (g_lay.bw[i] < 132)
+            g_lay.bw[i] = 132;
+        g_lay.bx[i] = right - g_lay.bw[i];
+        right = g_lay.bx[i] - 12;
+        g_lay.by[i] = g_lay.foot_y + (g_lay.foot_h - g_lay.bh) / 2;
+    }
+
+    /* disk list and summary card on the Pick page */
+    if (g_state == ST_PICK) {
+        int sw;
+        g_lay.disk_x = g_lay.body_x;
+        g_lay.disk_w = g_lay.body_w * 55 / 100;
+        if (g_lay.body_w - g_lay.disk_w - 20 < 220)
+            g_lay.disk_w = g_lay.body_w - 240;
+        if (g_lay.disk_w < 220)
+            g_lay.disk_w = g_lay.body_w;
+        g_lay.disk_y = g_lay.body_y + 36;
+        g_lay.disk_h = 62;
+        g_lay.disk_step = 72;
+        avail = g_lay.body_y + g_lay.body_h - g_lay.disk_y;
+        if (avail >= g_lay.disk_h)
+            g_lay.disk_vis = (avail - g_lay.disk_h) / g_lay.disk_step + 1;
+        else
+            g_lay.disk_vis = 1;
+        if (g_lay.disk_vis < 1)
+            g_lay.disk_vis = 1;
+        sw = g_lay.body_w - g_lay.disk_w - 20;
+        if (sw >= 200) {
+            g_lay.sum_x = g_lay.disk_x + g_lay.disk_w + 20;
+            g_lay.sum_y = g_lay.body_y;
+            g_lay.sum_w = sw;
+            g_lay.sum_h = g_lay.body_h;
+        }
+    }
+}
+
+static void ensure_disk_visible(void)
+{
+    if (g_lay.disk_vis < 1)
+        return;
+    if (g_sel < g_disk_top)
+        g_disk_top = g_sel;
+    if (g_sel >= g_disk_top + g_lay.disk_vis)
+        g_disk_top = g_sel - g_lay.disk_vis + 1;
+    if (g_disk_top > g_ndisks - g_lay.disk_vis)
+        g_disk_top = g_ndisks - g_lay.disk_vis;
+    if (g_disk_top < 0)
+        g_disk_top = 0;
+}
+
+static void draw_disk_icon(int x, int y, int s, int active)
+{
+    int iw = s * 62 / 100, ih = s * 42 / 100;
+    int ix = x + (s - iw) / 2, iy = y + (s - ih) / 2;
+
+    rrect(x, y, s, s, s / 4, active ? C_BLUE_SOFT : 0xeef2f7);
+    rrect(ix, iy, iw, ih, 3, active ? C_BLUE : 0x7b8ea6);
+    fill(ix + iw * 18 / 100, iy + ih * 58 / 100, iw * 46 / 100, 2,
+         active ? 0xdbeafe : 0xe8edf4);
+    fill(ix + iw * 76 / 100, iy + ih * 58 / 100, 3, 3, 0xffffff);
+}
+
+static void draw_header(void)
+{
+    int x = g_lay.card_x, y = g_lay.card_y;
+    int pad = g_lay.body_x - x;
+    char v[64], sub[128];
+    int ss;
+
+    /* the blue OmniOS tile */
+    rrect(x + pad, y + 24, 46, 46, 12, C_BLUE);
+    text_center(x + pad + 23, y + 24 + 7, "O", 4, 0xffffff);
+
+    text(x + pad + 62, y + 22, "Install OmniOS", 3, C_INK);
+    read_version(v, sizeof(v));
+    if (v[0])
+        snprintf(sub, sizeof(sub), "OmniOS %s  -  Live image", v);
+    else
+        snprintf(sub, sizeof(sub), "Live image and setup");
+    ss = text_w(sub, 2) <= g_lay.card_w - (pad + 62) - pad ? 2 : 1;
+    text(x + pad + 62, ss == 2 ? y + 52 : y + 56, sub, ss, C_DIM);
+}
+
+static void draw_stepper(void)
+{
+    static const char *const names[3] = { "Disk", "Confirm", "Install" };
+    int ls = 2, gap = 40, cw = 26, total = 0, cur, i;
+    int cy = g_lay.stepper_y + 14;
+    int xs[3], ws[3], x;
+
+    if (g_state == ST_PICK)
+        cur = 0;
+    else if (g_state == ST_CONFIRM)
+        cur = 1;
+    else if (g_state == ST_DONE)
+        cur = 3;
+    else
+        cur = 2;
+
+    for (i = 0; i < 3; i++)
+        total += cw + 10 + text_w(names[i], 2) + (i < 2 ? gap : 0);
+    if (total > g_lay.body_w) {
+        ls = 1;
+        gap = 24;
+        total = 0;
+        for (i = 0; i < 3; i++)
+            total += cw + 8 + text_w(names[i], ls) + (i < 2 ? gap : 0);
+    }
+    x = g_lay.body_x + (g_lay.body_w - total) / 2;
+    for (i = 0; i < 3; i++) {
+        xs[i] = x;
+        ws[i] = cw + (ls == 2 ? 10 : 8) + text_w(names[i], ls);
+        x += ws[i] + gap;
+    }
+
+    /* connectors between the steps */
+    for (i = 0; i < 2; i++)
+        line_t(xs[i] + ws[i] + 6, cy, xs[i + 1] - 6, cy, 2,
+               i < cur ? C_BLUE : 0xd5dbe5);
+
+    for (i = 0; i < 3; i++) {
+        int cx = xs[i] + cw / 2;
+        char num[4];
+        uint32_t col;
+
+        if (i == 2 && g_state == ST_FAIL) {
+            disc(cx, cy, 13, C_RED);
+            text_center(cx, cy - 8, "!", 2, 0xffffff);
+        } else if (i < cur) {
+            disc(cx, cy, 13, C_BLUE);
+            draw_check(cx, cy, 5, 2, 0xffffff);
+        } else if (i == cur) {
+            disc(cx, cy, 13, C_BLUE);
+            snprintf(num, sizeof(num), "%d", i + 1);
+            text_center(cx, cy - 8, num, 2, 0xffffff);
+        } else {
+            disc(cx, cy, 13, C_DISC_OFF);
+            snprintf(num, sizeof(num), "%d", i + 1);
+            text_center(cx, cy - 8, num, 2, C_MUTE);
+        }
+        if (i == 2 && g_state == ST_FAIL)
+            col = C_RED;
+        else
+            col = i <= cur ? C_INK : C_MUTE;
+        text(xs[i] + cw + (ls == 2 ? 10 : 8), cy - 4 * ls, names[i], ls, col);
+    }
+}
+
+static void draw_summary(void)
+{
+    static const char *const bullets[] = {
+        "Erase everything on the selected disk",
+        "Create a 128 MB EFI boot partition",
+        "Format a data partition for your files",
+        "Copy the OmniOS system to the disk",
+    };
+    int sx = g_lay.sum_x, sy = g_lay.sum_y, sw = g_lay.sum_w, sh = g_lay.sum_h;
+    int x = sx + 18, w = sw - 36, y = sy + 16, i;
+    const struct disk_info *d = &g_disks[g_sel];
+    char sz[32], line[200], tmp[128];
+    int note_lines, note_y, lim;
+
+    rbox(sx, sy, sw, sh, 12, 1, 0xf8fafd, C_CARD_BD);
+    text(x, y, "Selected disk", 1, C_MUTE);
+    y += 14;
+    fit_copy(tmp, sizeof(tmp), d->dev, w / 16 > 1 ? w / 16 : 1);
+    text(x, y, tmp, 2, C_INK);
+    y += 24;
+    fmt_gb(sz, sizeof(sz), d->bytes);
+    snprintf(line, sizeof(line), "%s  -  %s", d->model[0] ? d->model : "Disk", sz);
+    fit_copy(tmp, sizeof(tmp), line, w / 8 > 1 ? w / 8 : 1);
+    text(x, y, tmp, 1, C_DIM);
+    y += 12;
+    fill(x, y, w, 1, C_RULE);
+    y += 14;
+    y += wrap_text(x, y, w, "Installing OmniOS will:", 2, 24, C_INK, 3) * 24 + 4;
+
+    note_lines = wrap_count("You can keep using the live image with Try OmniOS.",
+                            w, 1);
+    if (note_lines > 2)
+        note_lines = 2;
+    note_y = sy + sh - 14 - note_lines * 13;
+    lim = note_y - 8;
+
+    for (i = 0; i < (int)(sizeof(bullets) / sizeof(bullets[0])); i++) {
+        int avail = (lim - y) / 13, lines;
+        if (avail < 1)
+            break;
+        if (avail > 3)
+            avail = 3;
+        disc(x + 4, y + 4, 3, C_BLUE);
+        lines = wrap_text(x + 16, y, w - 16, bullets[i], 1, 13, C_TEXT, avail);
+        y += lines * 13 + 7;
+    }
+    if (note_y > y + 4)
+        wrap_text(x, note_y, w, "You can keep using the live image with Try OmniOS.",
+                  1, 13, C_DIM, note_lines);
+}
+
+static void draw_pick(void)
+{
+    int x = g_lay.body_x, y = g_lay.body_y, w = g_lay.body_w;
+    int i;
+
+    text_fit(x, y + 6, w, "Where do you want to install OmniOS?", 2, C_INK);
+
+    if (g_ndisks == 0)
+        text(x, g_lay.disk_y + 8, "No disk was found to install OmniOS on.", 2, C_DIM);
+
+    for (i = g_disk_top; i < g_ndisks && i < g_disk_top + g_lay.disk_vis; i++) {
+        const struct disk_info *d = &g_disks[i];
+        int sel = i == g_sel, hot = i == g_lay.disk_hot;
+        int rx = g_lay.disk_x, ry = g_lay.disk_y + (i - g_disk_top) * g_lay.disk_step;
+        int rw = g_lay.disk_w, rh = g_lay.disk_h;
+        int text_x = rx + 90, text_px = rw - 90 - 14;
+        uint32_t rowbg = sel ? 0xeaf3fd : hot ? C_FIELD : C_CARD;
+        char sz[32], meta[160], tmp[128];
+
+        if (sel)
+            rbox(rx, ry, rw, rh, 10, 2, rowbg, C_BLUE);
+        else if (hot)
+            rbox(rx, ry, rw, rh, 10, 1, rowbg, 0xcbd5e1);
+        else
+            rbox(rx, ry, rw, rh, 10, 1, rowbg, C_CARD_BD);
+
+        /* radio button */
+        if (sel) {
+            disc(rx + 22, ry + rh / 2, 10, C_BLUE);
+            disc(rx + 22, ry + rh / 2, 6, 0xffffff);
+            disc(rx + 22, ry + rh / 2, 4, C_BLUE);
+        } else {
+            disc(rx + 22, ry + rh / 2, 10, 0xb6c1cf);
+            disc(rx + 22, ry + rh / 2, 8, rowbg);
+        }
+        draw_disk_icon(rx + 42, ry + (rh - 38) / 2, 38, sel);
+
+        fit_copy(tmp, sizeof(tmp), d->dev, text_px / 16 > 1 ? text_px / 16 : 1);
+        text(text_x, ry + 11, tmp, 2, C_INK);
+        fmt_gb(sz, sizeof(sz), d->bytes);
+        snprintf(meta, sizeof(meta), "%s  -  %s", d->model[0] ? d->model : "Disk", sz);
+        fit_copy(tmp, sizeof(tmp), meta, text_px / 8 > 1 ? text_px / 8 : 1);
+        text(text_x, ry + 37, tmp, 1, C_DIM);
+    }
+
+    /* scroll bar for a long disk list */
+    if (g_ndisks > g_lay.disk_vis) {
+        int tx = g_lay.disk_x + g_lay.disk_w + 6;
+        int track_h = (g_lay.disk_vis - 1) * g_lay.disk_step + g_lay.disk_h;
+        int th = track_h * g_lay.disk_vis / g_ndisks;
+        int ty;
+        if (th < 28)
+            th = 28;
+        ty = g_lay.disk_y + (track_h - th) * g_disk_top /
+             (g_ndisks - g_lay.disk_vis);
+        rrect(tx, g_lay.disk_y, 5, track_h, 2, 0xe3e8f0);
+        rrect(tx, ty, 5, th, 2, 0xb8c3d2);
+    }
+
+    if (g_lay.sum_w >= 200)
+        draw_summary();
+}
+
+static void draw_confirm(void)
+{
+    static const char *const info[] = {
+        "OmniOS will be installed to this disk and your computer will start from it.",
+        "A 128 MB EFI System Partition and a data partition for your files will be created.",
+        "Other operating systems and all files on this disk will be removed.",
+    };
+    int x = g_lay.body_x, y = g_lay.body_y, w = g_lay.body_w;
+    int bottom = g_lay.body_y + g_lay.body_h, i, rw;
+    const struct disk_info *d = &g_disks[g_sel];
+    char sz[32], meta[200], tmp[256];
+    int lines, wh;
+
+    /* warning badge + heading */
+    disc(x + 22, y + 18, 21, C_RED);
+    text_center(x + 22, y + 18 - 12, "!", 3, 0xffffff);
+    text_fit(x + 56, y + 9, w - 56, "Erase this disk and install OmniOS?", 2, C_INK);
+    y += 52;
+
+    /* the disk that will be erased */
+    rw = w - 72 - 14 - (w >= 440 ? 150 : 0);
+    if (rw < 48)
+        rw = 48;
+    rbox(x, y, w, 78, 12, 1, 0xf8fafd, C_CARD_BD);
+    draw_disk_icon(x + 18, y + 19, 40, 1);
+    fit_copy(tmp, sizeof(tmp), d->dev, rw / 16 > 1 ? rw / 16 : 1);
+    text(x + 72, y + 16, tmp, 2, C_INK);
+    fmt_gb(sz, sizeof(sz), d->bytes);
+    snprintf(meta, sizeof(meta), "%s  -  %s", d->model[0] ? d->model : "Disk", sz);
+    fit_copy(tmp, sizeof(tmp), meta, rw / 8 > 1 ? rw / 8 : 1);
+    text(x + 72, y + 43, tmp, 1, C_DIM);
+    if (w >= 440) {
+        int pw = text_w("Will be erased", 1) + 20;
+        rrect(x + w - 18 - pw, y + 27, pw, 24, 12, 0xfde7e5);
+        text_center(x + w - 18 - pw / 2, y + 27 + 8, "Will be erased", 1, C_RED);
+    }
+    y += 78 + 18;
+
+    /* warning card */
+    snprintf(tmp, sizeof(tmp),
+             "Everything on this disk will be permanently deleted, including files from other operating systems. This can't be undone.");
+    wh = wrap_count(tmp, w - 44, 2) * 24 + 28;
+    rbox(x, y, w, wh, 12, 1, C_RED_SOFT, C_RED_LINE);
+    rrect(x + 12, y + 14, 4, wh - 28, 2, C_RED);
+    wrap_text(x + 28, y + 14, w - 44, tmp, 2, 24, 0x7a1f17, 8);
+    y += wh + 18;
+
+    /* what happens next */
+    for (i = 0; i < (int)(sizeof(info) / sizeof(info[0])); i++) {
+        int avail = (bottom - y) / 13;
+        if (avail < 1)
+            break;
+        if (avail > 3)
+            avail = 3;
+        disc(x + 5, y + 4, 4, C_BLUE);
+        lines = wrap_text(x + 18, y, w - 18, info[i], 1, 13, C_DIM, avail);
+        y += lines * 13 + 7;
+    }
+}
+
+static void draw_busy(void)
+{
+    static const char *const stg[4] = {
+        "Partition the disk",
+        "Format the partitions",
+        "Copy OmniOS and prepare files",
+        "Finish up",
+    };
+    int x = g_lay.body_x, y = g_lay.body_y, w = g_lay.body_w;
+    int pct = g_progress, stage, i, cy;
+    char pc[16], msg[300];
+
+    if (pct < 0)
+        pct = 0;
+    if (pct > 100)
+        pct = 100;
+    if (pct >= 100)
+        stage = 4;
+    else if (pct >= 95)
+        stage = 3;
+    else if (pct >= 45)
+        stage = 2;
+    else if (pct >= 15)
+        stage = 1;
+    else
+        stage = 0;
+
+    text_fit(x, y + 2, w, "Installing OmniOS", 3, C_INK);
+    y += 48;
+
+    snprintf(pc, sizeof(pc), "%d%%", pct);
+    text_right(x + w, y, pc, 2, C_BLUE);
+    snprintf(msg, sizeof(msg), "%s", g_msg[0] ? g_msg : "Preparing...");
+    text_fit(x, y + 4, w - text_w(pc, 2) - 16, msg, 2, C_DIM);
+    y += 28;
+    rrect(x, y, w, 12, 6, 0xe4e9f0);
+    if (pct > 0) {
+        int pw = w * pct / 100;
+        if (pw < 12)
+            pw = 12;
+        rrect(x, y, pw, 12, 6, C_BLUE);
+    }
+    y += 12 + 28;
+
+    for (i = 0; i < 4; i++) {
+        int sy = y + i * 42;
+        int done = i < stage, active = i == stage && stage < 4;
+        uint32_t col = done || active ? C_INK : C_MUTE;
+        if (sy + 38 > g_lay.body_y + g_lay.body_h - 24)
+            break;
+        if (active)
+            rrect(x - 8, sy, w + 16, 36, 8, C_BLUE_SOFT);
+        cy = sy + 16;
+        if (done) {
+            disc(x + 14, cy, 12, C_BLUE);
+            draw_check(x + 14, cy, 5, 2, 0xffffff);
+        } else if (active) {
+            disc(x + 14, cy, 12, C_BLUE);
+            text_center(x + 14, cy - 8, ">", 2, 0xffffff);
+        } else {
+            disc(x + 14, cy, 12, C_DISC_OFF);
+            disc(x + 14, cy, 4, 0xc5cedb);
+        }
+        text_fit(x + 38, cy - 8, w - 44, stg[i], 2, col);
+    }
+    text_fit(x, g_lay.body_y + g_lay.body_h - 16, w,
+             "This can take a few minutes. Don't turn off your computer.", 1,
+             C_MUTE);
+}
+
+static void draw_done(void)
+{
+    static const char *const lines[2] = {
+        "Starts OmniOS from its EFI boot partition.",
+        "Keeps your files, apps and updates on the data partition.",
+    };
+    int x = g_lay.body_x, w = g_lay.body_w, iw = w - 40;
+    const struct disk_info *d = &g_disks[g_sel];
+    char sz[32], tmp[200], meta[200];
+    int i, l1, l2, card_h, top, card_y, iy, avail;
+
+    l1 = wrap_count(lines[0], iw - 22, 1);
+    l2 = wrap_count(lines[1], iw - 22, 1);
+    card_h = 106 + (l1 + l2) * 13;
+    if (card_h > g_lay.body_h - 80)
+        card_h = g_lay.body_h - 80;
+    if (card_h < 80)
+        card_h = 80;
+    top = g_lay.body_y + (g_lay.body_h - (80 + card_h)) / 2;
+    if (top < g_lay.body_y)
+        top = g_lay.body_y;
+
+    disc(x + 28, top + 26, 27, C_GREEN);
+    draw_check(x + 28, top + 26, 11, 4, 0xffffff);
+    text_fit(x + 72, top + 4, w - 72, "OmniOS is installed", 3, C_INK);
+    text_fit(x + 72, top + 38, w - 72, "Setup finished and your disk is ready.", 2, C_DIM);
+
+    card_y = top + 80;
+    rbox(x, card_y, w, card_h, 12, 1, 0xf8fafd, C_CARD_BD);
+
+    iy = card_y + 16;
+    text(x + 20, iy, "Installed to", 1, C_MUTE);
+    iy += 14;
+    fmt_gb(sz, sizeof(sz), d->bytes);
+    snprintf(tmp, sizeof(tmp), "%s  (%s)", d->dev, sz);
+    fit_copy(meta, sizeof(meta), tmp, iw / 16 > 1 ? iw / 16 : 1);
+    text(x + 20, iy, meta, 2, C_INK);
+    iy += 26;
+    fit_copy(meta, sizeof(meta), d->model[0] ? d->model : "Disk",
+             iw / 8 > 1 ? iw / 8 : 1);
+    text(x + 20, iy, meta, 1, C_DIM);
+    iy += 16;
+    fill(x + 20, iy, iw, 1, C_RULE);
+    iy += 12;
+
+    for (i = 0; i < 2; i++) {
+        avail = (card_y + card_h - 10 - iy) / 13;
+        if (avail < 1)
+            break;
+        disc(x + 28, iy + 5, 6, C_GREEN);
+        draw_check(x + 28, iy + 5, 3, 1, 0xffffff);
+        iy += wrap_text(x + 42, iy, iw - 22, lines[i], 1, 13, C_TEXT, avail) * 13 + 8;
+    }
+}
+
+static void draw_fail(void)
+{
+    const char *msg = g_msg[0] ? g_msg : "The installation failed.";
+    int x = g_lay.body_x, w = g_lay.body_w, txtw = w - 40;
+    int lines = wrap_count(msg, txtw, 2), card_h, top, y, avail;
+
+    if (lines > 6)
+        lines = 6;
+    card_h = lines * 24 + 28;
+    top = g_lay.body_y + (g_lay.body_h - (80 + card_h + 30)) / 2;
+    if (top < g_lay.body_y)
+        top = g_lay.body_y;
+
+    disc(x + 28, top + 26, 27, C_RED);
+    draw_cross(x + 28, top + 26, 9, 4, 0xffffff);
+    text_fit(x + 72, top + 4, w - 72, "Installation failed", 3, C_INK);
+    text_fit(x + 72, top + 38, w - 72, "OmniOS couldn't be installed.", 2, C_DIM);
+    y = top + 80;
+
+    rbox(x, y, w, card_h, 12, 1, C_RED_SOFT, C_RED_LINE);
+    wrap_text(x + 20, y + 14, txtw, msg, 2, 24, 0x7a1f17, lines);
+    y += card_h + 14;
+
+    avail = (g_lay.body_y + g_lay.body_h - y) / 13;
+    if (avail > 0)
+        wrap_text(x, y, w,
+                  "Nothing was changed on the disk, or the disk may be damaged. Check that the disk is connected, then close Setup and try again.",
+                  1, 13, C_DIM, avail);
+}
+
+static void draw_footer(void)
+{
+    static const char *const captions[] = {
+        "Select a disk, then choose Install OmniOS.",
+        "This action is permanent and can't be undone.",
+        "Please keep your computer on.",
+        "You can close Setup or restart your computer now.",
+        ""
+    };
+    int i, y = g_lay.foot_y;
+    int limit = g_lay.body_x + g_lay.body_w;
+
+    fill(g_lay.body_x, y, g_lay.body_w, 1, C_RULE);
+    for (i = 0; i < g_lay.bn; i++)
+        if (g_lay.bx[i] < limit)
+            limit = g_lay.bx[i];
+    if (captions[g_state][0]) {
+        int maxc = (limit - 16 - g_lay.body_x) / 8;
+        char cap[128];
+        if (maxc >= 6) {
+            fit_copy(cap, sizeof(cap), captions[g_state], maxc);
+            text(g_lay.body_x, vtext_y(y, g_lay.foot_h, 1), cap, 1, C_DIM);
+        }
+    }
+    for (i = 0; i < g_lay.bn; i++) {
+        int bx = g_lay.bx[i], by = g_lay.by[i], bw = g_lay.bw[i], bh = g_lay.bh;
+        int primary = (g_state == ST_PICK && i == 1) ||
+                      (g_state == ST_CONFIRM && i == 1) ||
+                      (g_state == ST_DONE && i == 1) ||
+                      (g_state == ST_FAIL && i == 0);
+        int danger = g_state == ST_CONFIRM && i == 1;
+        int hot = g_lay.btn_hot == i;
+        uint32_t bg, fg;
+
+        if (danger) {
+            bg = hot ? C_RED_H : C_RED;
+            fg = 0xffffff;
+            rrect(bx, by, bw, bh, 8, bg);
+        } else if (primary) {
+            bg = hot ? C_BLUE_H : C_BLUE;
+            fg = 0xffffff;
+            rrect(bx, by, bw, bh, 8, bg);
+        } else {
+            bg = hot ? 0xf1f5fa : C_CARD;
+            fg = C_INK;
+            rbox(bx, by, bw, bh, 8, 1, bg, 0xc7d0dc);
+        }
+        text_center(bx + bw / 2, by + (bh - 16) / 2, btn_label(g_state, i), 2, fg);
     }
 }
 
 static void render(void)
 {
-    int bx[2], by[2], bw = 0, bh = 0, n = 0, i;
-    int cx = g_sw / 2;
+    int i;
 
-    fill(0, 0, g_sw, g_sh, C_BG);
-    fill(0, 0, g_sw, 78, C_PANEL);
-    text(36, 20, "Install OmniOS", 3, C_TEXT);
-    {
-        char v[80];
-        read_version(v, sizeof(v));
-        text(36, 50, "Set up OmniOS on your computer", 1, C_MUTED);
-        if (v[0]) {
-            char line[120];
-            snprintf(line, sizeof(line), "OmniOS %s  -  live image", v);
-            text(g_sw - 36 - text_w(line, 1), 32, line, 1, C_MUTED);
-        }
-    }
+    layout();
 
+    /* hovered button / disk row */
+    g_lay.btn_hot = -1;
+    for (i = 0; i < g_lay.bn; i++)
+        if (hit(g_px, g_py, g_lay.bx[i], g_lay.by[i], g_lay.bw[i], g_lay.bh))
+            g_lay.btn_hot = i;
+    g_lay.disk_hot = -1;
     if (g_state == ST_PICK) {
-        int lx = 36, ly = 104, lw = g_sw / 2 - 20, row_h = 56;
-        text(lx, ly - 24, "Where do you want to install OmniOS?", 2, C_TEXT);
-        fill(lx, ly, lw, 2, 0x334155);
-        for (i = 0; i < g_ndisks; i++) {
-            char sz[32], line[128];
-            int y = ly + 12 + i * row_h;
-            int hot = hit(g_px, g_py, lx, y, lw, row_h - 6);
-            if (i == g_sel || hot)
-                box(lx, y, lw, row_h - 6, i == g_sel ? 0x1d4ed8 : 0x1e293b,
-                    i == g_sel ? 0x60a5fa : 0x334155);
-            fmt_gb(sz, sizeof(sz), g_disks[i].bytes);
-            snprintf(line, sizeof(line), "%s  (%s)", g_disks[i].dev, sz);
-            text(lx + 16, y + 12, line, 2, C_TEXT);
-            text(lx + 16, y + 32, g_disks[i].model, 1, C_MUTED);
-            if (i == g_sel)
-                text(lx + lw - 26, y + 18, ">", 2, C_TEXT);
-        }
-        if (g_ndisks == 0)
-            text(lx, ly + 28, "No disk was found to install OmniOS on.", 2, C_MUTED);
-        /* info card on the right */
-        {
-            int ix = g_sw / 2 + 24, iy = 86;
-            box(ix, iy, g_sw - ix - 36, g_sh - iy - 116, C_PANEL, 0x334155);
-            text(ix + 22, iy + 20, "Installing OmniOS will:", 2, C_TEXT);
-            text(ix + 22, iy + 58, "- erase the selected disk", 1, C_MUTED);
-            text(ix + 22, iy + 78, "- create an EFI boot partition", 1, C_MUTED);
-            text(ix + 22, iy + 98, "- format a data partition for your files", 1, C_MUTED);
-            text(ix + 22, iy + 118, "- copy the OmniOS system to the disk", 1, C_MUTED);
-            text(ix + 22, iy + 162, "After installation, OmniOS starts from this", 1, C_MUTED);
-            text(ix + 22, iy + 182, "disk, with your files and updates kept.", 1, C_MUTED);
-            text(ix + 22, iy + 230, "Pick a disk, then choose Install OmniOS.", 1, C_MUTED);
-            text(ix + 22, iy + 250, "Choose Try OmniOS to keep using the live image.", 1, C_MUTED);
-        }
-        buttons(ST_PICK, bx, by, &bw, &bh, &n);
-        box(bx[0], by[0], bw, bh, 0x334155, 0x64748b);
-        text_center(bx[0] + bw / 2, by[0] + 14, "Try OmniOS", 2, C_TEXT);
-        box(bx[1], by[1], bw, bh, C_BLUE, 0x93c5fd);
-        text_center(bx[1] + bw / 2, by[1] + 14, "Install OmniOS", 2, 0xffffff);
-    } else if (g_state == ST_CONFIRM) {
-        char sz[32], line[160];
-        int cw = 760, x = cx - cw / 2, y = 150;
-        fmt_gb(sz, sizeof(sz), g_disks[g_sel].bytes);
-        box(x, y, cw, 300, C_PANEL, 0xf59e0b);
-        text(x + 30, y + 28, "Erase this disk and install OmniOS?", 3, C_TEXT);
-        snprintf(line, sizeof(line), "%s  (%s)  %s", g_disks[g_sel].dev, sz,
-                 g_disks[g_sel].model);
-        text(x + 30, y + 92, line, 2, 0xfbbf24);
-        text(x + 30, y + 142, "Everything on the disk will be permanently deleted,", 1, C_TEXT);
-        text(x + 30, y + 160, "including files from other operating systems.", 1, C_TEXT);
-        text(x + 30, y + 200, "OmniOS will be installed to this disk and the computer", 1, C_MUTED);
-        text(x + 30, y + 218, "will start OmniOS from it.", 1, C_MUTED);
-        text(x + 30, y + 256, "Esc: go back", 1, C_MUTED);
-        buttons(ST_CONFIRM, bx, by, &bw, &bh, &n);
-        box(bx[0], by[0], bw, bh, 0x334155, 0x64748b);
-        text_center(bx[0] + bw / 2, by[0] + 14, "Cancel", 2, C_TEXT);
-        box(bx[1], by[1], bw, bh, C_RED, 0xfca5a5);
-        text_center(bx[1] + bw / 2, by[1] + 14, "Erase and install", 2, 0xffffff);
-    } else if (g_state == ST_BUSY) {
-        int cw = 760, x = cx - cw / 2, y = 220;
-        box(x, y, cw, 230, C_PANEL, 0x334155);
-        text(x + 30, y + 26, "Installing OmniOS", 3, C_TEXT);
-        text(x + 30, y + 84, g_msg, 2, C_MUTED);
-        fill(x + 30, y + 138, cw - 60, 18, 0x0f172a);
-        if (g_progress > 0)
-            fill(x + 30, y + 138, (cw - 60) * g_progress / 100, 18, C_BLUE);
-        {
-            char pc[16];
-            snprintf(pc, sizeof(pc), "%d%%", g_progress);
-            text(x + 30, y + 170, pc, 2, C_MUTED);
-            text(x + cw - 30 - text_w("Please wait...", 1), y + 176,
-                 "Please wait...", 1, C_MUTED);
-        }
-    } else {
-        int success = g_state == ST_DONE;
-        int cw = 760, x = cx - cw / 2, y = 190;
-        box(x, y, cw, 250, C_PANEL, success ? C_GREEN : C_RED);
-        text(x + 30, y + 30, success ? "OmniOS is installed" : "Installation failed",
-             3, success ? 0x86efac : 0xfca5a5);
-        text(x + 30, y + 100, g_msg, 1, C_TEXT);
-        if (success) {
-            char sz[32], line[160];
-            fmt_gb(sz, sizeof(sz), g_disks[g_sel].bytes);
-            snprintf(line, sizeof(line), "%s (%s) now starts OmniOS from its EFI boot partition.",
-                     g_disks[g_sel].dev, sz);
-            text(x + 30, y + 126, line, 1, C_MUTED);
-            text(x + 30, y + 146, "Your files, apps and updates will be kept on the data partition.", 1, C_MUTED);
-        } else {
-            text(x + 30, y + 130, "Nothing was changed on the disk, or the disk may be damaged.", 1, C_MUTED);
-        }
-        buttons(g_state, bx, by, &bw, &bh, &n);
-        if (success) {
-            box(bx[0], by[0], bw, bh, 0x334155, 0x64748b);
-            text_center(bx[0] + bw / 2, by[0] + 14, "Close", 2, C_TEXT);
-            box(bx[1], by[1], bw, bh, C_BLUE, 0x93c5fd);
-            text_center(bx[1] + bw / 2, by[1] + 14, "Restart now", 2, 0xffffff);
-        } else {
-            box(bx[0], by[0], bw, bh, C_BLUE, 0x93c5fd);
-            text_center(bx[0] + bw / 2, by[0] + 14, "Close", 2, 0xffffff);
+        for (i = g_disk_top; i < g_ndisks && i < g_disk_top + g_lay.disk_vis; i++) {
+            int ry = g_lay.disk_y + (i - g_disk_top) * g_lay.disk_step;
+            if (hit(g_px, g_py, g_lay.disk_x, ry, g_lay.disk_w, g_lay.disk_h))
+                g_lay.disk_hot = i;
         }
     }
 
-    /* pointer: a small arrow */
-    {
-        int j;
-        for (j = 0; j < 16; j++)
-            fill(g_px + j, g_py + j, 2, 2, 0xf8fafc);
-        fill(g_px, g_py, 2, 16, 0xf8fafc);
-        fill(g_px, g_py, 10, 2, 0xf8fafc);
-        fill(g_px + 2, g_py + 2, 2, 12, 0x0f172a);
+    raster_gradient_v(&g_r, 0, 0, g_sw, g_sh, C_BG_TOP, C_BG_BOT);
+
+    /* a soft shadow behind the card */
+    rrect(g_lay.card_x - 8, g_lay.card_y - 2, g_lay.card_w + 16, g_lay.card_h + 14,
+          24, 0xe6edf7);
+    rrect(g_lay.card_x - 4, g_lay.card_y + 1, g_lay.card_w + 8, g_lay.card_h + 9,
+          20, 0xdce6f2);
+    rrect(g_lay.card_x - 1, g_lay.card_y + 3, g_lay.card_w + 2, g_lay.card_h + 5,
+          16, 0xd3dfee);
+    rbox(g_lay.card_x, g_lay.card_y, g_lay.card_w, g_lay.card_h, 14, 1, C_CARD,
+         C_CARD_BD);
+
+    draw_header();
+    draw_stepper();
+    fill(g_lay.body_x, g_lay.card_y + 148, g_lay.body_w, 1, C_RULE);
+
+    switch (g_state) {
+    case ST_PICK:    draw_pick();    break;
+    case ST_CONFIRM: draw_confirm(); break;
+    case ST_BUSY:    draw_busy();    break;
+    case ST_DONE:    draw_done();    break;
+    default:         draw_fail();    break;
     }
+    draw_footer();
+    draw_cursor(g_px, g_py);
 }
 
 static void ui_progress(int pct, const char *what)
 {
+    if (pct < 0)
+        pct = 0;
+    if (pct > 100)
+        pct = 100;
     g_progress = pct;
     snprintf(g_msg, sizeof(g_msg), "%s...", what);
     render();
@@ -1243,13 +1990,17 @@ static int run_gui(void)
     g_py = g_sh / 2;
     g_moved = 1;
     g_sel = 0;
+    g_disk_top = 0;
+    g_state = ST_PICK;
+    layout();
+    ensure_disk_visible();
 
     omni_devs_open(&devs);
     n = omni_devs_nfds(&devs);
     render();
 
     while (!quit) {
-        int bx[2], by[2], bw, bh, bn, clicked = -1, j;
+        int clicked = -1, j;
         if (n > 0) {
             omni_devs_fill(&devs, pfds);
             if (poll(pfds, (nfds_t)n, 500) < 0) {
@@ -1263,7 +2014,6 @@ static int run_gui(void)
         } else {
             poll(NULL, 0, 200);
         }
-        buttons(g_state, bx, by, &bw, &bh, &bn);
         while (omni_input_next(&e) == 0) {
             if (e.type == 2) {
                 g_px += e.dx;
@@ -1278,27 +2028,63 @@ static int run_gui(void)
                 g_py = (int)((long)e.dy * (g_sh - 1) / 65535);
                 g_moved = 1;
             } else if (e.type == 3) {
-                if (e.key == 1 && e.pressed) {
+                if ((e.key == 4 || e.key == 5) && e.pressed) {
+                    /* the wheel scrolls a long disk list */
+                    if (g_state == ST_PICK && g_ndisks > g_lay.disk_vis) {
+                        g_disk_top += e.key == 4 ? -1 : 1;
+                        if (g_disk_top > g_ndisks - g_lay.disk_vis)
+                            g_disk_top = g_ndisks - g_lay.disk_vis;
+                        if (g_disk_top < 0)
+                            g_disk_top = 0;
+                        render();
+                    }
+                } else if (e.key == 1 && e.pressed) {
+                    layout();
                     if (g_state == ST_PICK) {
                         /* click a disk row */
-                        int lx = 36, ly = 104, lw = g_sw / 2 - 20, row_h = 56;
-                        for (j = 0; j < g_ndisks; j++)
-                            if (hit(g_px, g_py, lx, ly + 12 + j * row_h, lw, row_h - 6))
+                        for (j = g_disk_top; j < g_ndisks &&
+                             j < g_disk_top + g_lay.disk_vis; j++) {
+                            int ry = g_lay.disk_y + (j - g_disk_top) * g_lay.disk_step;
+                            if (hit(g_px, g_py, g_lay.disk_x, ry, g_lay.disk_w,
+                                    g_lay.disk_h))
                                 g_sel = j;
+                        }
                     }
-                    for (j = 0; j < bn; j++)
-                        if (hit(g_px, g_py, bx[j], by[j], bw, bh))
+                    for (j = 0; j < g_lay.bn; j++)
+                        if (hit(g_px, g_py, g_lay.bx[j], g_lay.by[j], g_lay.bw[j],
+                                g_lay.bh))
                             clicked = j;
-                    if (clicked >= 0)
+                    if (clicked >= 0) {
+                        int was = g_state;
                         quit = ui_action(clicked, 0);
+                        if (g_state != was) {
+                            g_disk_top = 0;
+                            layout();
+                            ensure_disk_visible();
+                        }
+                    }
                     render();
                 }
             } else if (e.type == 1 && e.pressed) {
                 if (e.key == OMNI_KEY_UP && g_sel > 0) {
                     g_sel--;
+                    layout();
+                    ensure_disk_visible();
                     render();
                 } else if (e.key == OMNI_KEY_DOWN && g_sel + 1 < g_ndisks) {
                     g_sel++;
+                    layout();
+                    ensure_disk_visible();
+                    render();
+                } else if (e.key == OMNI_KEY_HOME && g_sel != 0) {
+                    g_sel = 0;
+                    layout();
+                    ensure_disk_visible();
+                    render();
+                } else if (e.key == OMNI_KEY_END && g_sel != g_ndisks - 1) {
+                    g_sel = g_ndisks - 1;
+                    layout();
+                    ensure_disk_visible();
                     render();
                 } else if (e.key == OMNI_KEY_ENTER || e.key == OMNI_KEY_KPENTER) {
                     if (g_state == ST_CONFIRM)
@@ -1314,6 +2100,9 @@ static int run_gui(void)
                 } else if (e.key == OMNI_KEY_ESC) {
                     if (g_state == ST_CONFIRM) {
                         g_state = ST_PICK;
+                        g_disk_top = 0;
+                        layout();
+                        ensure_disk_visible();
                         render();
                     } else if (g_state == ST_PICK) {
                         quit = 1;
@@ -1322,6 +2111,8 @@ static int run_gui(void)
                     }
                 } else if (e.key == OMNI_KEY_TAB && g_state == ST_PICK) {
                     g_sel = (g_sel + 1) % g_ndisks;
+                    layout();
+                    ensure_disk_visible();
                     render();
                 }
             }

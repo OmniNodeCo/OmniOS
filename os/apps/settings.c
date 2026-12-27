@@ -22,6 +22,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -37,6 +38,7 @@
 #include "../gui/catalog.h"
 #include "../gui/client.h"
 #include "../gui/netinfo.h"
+#include "../gui/omnipkg.h"
 #include "../gui/settings.h"
 #include "../gui/theme.h"         /* the wallpapers, for the previews */
 #include "../gui/updstat.h"
@@ -463,16 +465,97 @@ static void page_personal(struct app *a)
     toggle(a, y + 48, a->set.desktop_icons, T_DESKICONS);
 }
 
+#define APPS_LIST_MAX (OMNI_CATALOG_MAX + 32)
+#define APPS_PKG_MAX  32
+
+struct apps_row {
+    const char *name, *sub;
+    uint32_t color;
+    char glyph;
+};
+
+/* package info for the .omni rows (their names live in here) */
+static struct {
+    struct omni_pkg_info pkg;
+} g_apps_pkg[APPS_PKG_MAX];
+
+/* append the installed .omni packages: $HOME/Apps, then OmniOS's own */
+static void apps_add_pkgs(struct apps_row *list, int *n)
+{
+    char dirs[2][512];
+    int k, count = 0;
+
+    omni_pkg_user_dir(dirs[0], sizeof(dirs[0]));
+    snprintf(dirs[1], sizeof(dirs[1]), "%s", OMNI_PKG_SYS_DIR);
+    for (k = 0; k < 2; k++) {
+        DIR *d = opendir(dirs[k]);
+        struct dirent *de;
+        if (!d)
+            continue;
+        while ((de = readdir(d)) != NULL && count < APPS_PKG_MAX && *n < APPS_LIST_MAX) {
+            size_t l = strlen(de->d_name);
+            char path[600];
+            struct omni_pkg_info *pk;
+            int i, dup = 0;
+
+            if (l < 6 || strcmp(de->d_name + l - 5, ".omni") != 0)
+                continue;
+            snprintf(path, sizeof(path), "%s/%s", dirs[k], de->d_name);
+            pk = &g_apps_pkg[count].pkg;
+            if (omni_pkg_read_info(path, pk) != 0)
+                continue;
+            for (i = 0; i < *n; i++)
+                if (strcasecmp(list[i].name, pk->name) == 0) {
+                    dup = 1;
+                    break;
+                }
+            if (dup) {
+                omni_pkg_free(pk);
+                continue;
+            }
+            list[*n].name = pk->name;
+            list[*n].sub = pk->category[0] ? pk->category : "OmniOS app";
+            list[*n].color = pk->rgb ? pk->rgb : 0x6366f1;
+            list[*n].glyph = pk->glyph ? pk->glyph
+                                       : (pk->name[0] ? pk->name[0] : '?');
+            omni_pkg_free(pk);              /* the list shows the glyph */
+            (*n)++;
+            count++;
+        }
+        closedir(d);
+    }
+}
+
 static void page_apps(struct app *a)
 {
     struct omni_client_conn *c = &a->c;
+    static struct apps_row list[APPS_LIST_MAX];
     unsigned char inst[OMNI_CATALOG_MAX];
-    int y = 62, i, n = 0, shown = 0, rows, cw = card_w(a);
+    int y = 62, i, j, start, n = 0, shown = 0, rows, cw = card_w(a);
     char s[64];
 
     omni_apps_load(inst);
-    for (i = 0; i < omni_catalog_n; i++)
-        n += inst[i] ? 1 : 0;
+    for (i = 0; i < omni_catalog_n && n < APPS_LIST_MAX; i++) {
+        const struct omni_app_info *ap = &omni_catalog[i];
+        if (!inst[i])
+            continue;
+        list[n].name = ap->name;
+        list[n].sub = ap->system ? "System app" : ap->category;
+        list[n].color = ap->color;
+        list[n].glyph = ap->glyph;
+        n++;
+    }
+    start = n;
+    apps_add_pkgs(list, &n);
+    for (j = start + 1; j < n; j++) {       /* packages by name */
+        struct apps_row t = list[j];
+        i = j - 1;
+        while (i >= start && strcasecmp(list[i].name, t.name) > 0) {
+            list[i + 1] = list[i];
+            i--;
+        }
+        list[i + 1] = t;
+    }
     rows = (a->h - 62 - 104 - 64) / 34;
     if (rows > n)
         rows = n;
@@ -481,14 +564,12 @@ static void page_apps(struct app *a)
     snprintf(s, sizeof(s), "%d apps", n);
     right_text(a, y + 18, C_DIM, s);
     omni_client_fill(c, CARD_X + 18, y + 40, cw - 36, 1, C_BORDER);
-    for (i = 0; i < omni_catalog_n && shown < rows; i++) {
-        const struct omni_app_info *ap = &omni_catalog[i];
+    for (i = 0; i < n && shown < rows; i++) {
+        const struct apps_row *row = &list[i];
         int ry = y + 46 + shown * 34;
-        if (!inst[i])
-            continue;
-        omni_client_icon(c, CARD_X + 18, ry + 5, 24, ap->color, ap->glyph);
-        omni_client_textt(c, CARD_X + 54, ry + 13, C_INK, ap->name);
-        right_text(a, ry + 13, C_DIM, ap->system ? "System app" : ap->category);
+        omni_client_icon(c, CARD_X + 18, ry + 5, 24, row->color, row->glyph);
+        omni_client_textt(c, CARD_X + 54, ry + 13, C_INK, row->name);
+        right_text(a, ry + 13, C_DIM, row->sub);
         shown++;
     }
     if (n > rows) {

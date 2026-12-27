@@ -7,26 +7,30 @@
  * opens, and lists the .omni files in the user's Apps folder). System apps
  * are always installed.
  *
- * Core apps are built into /usr/bin; "installing" one adds it to the Start
- * menu. The other catalog apps are .omni packages published on GitHub (see
- * /etc/omnios-store.conf): Get downloads <id>.omni to /tmp/omnios-store with
- * wget, then "omx install" checks its seal and with OmniOS Defender and
- * copies it into the user's Apps folder. Removing one deletes that file.
- * Which ones are installed is kept in the catalog state file, reconciled
- * with what is really in the Apps folder when the store opens.
+ * Core system apps are built into /usr/bin. The other apps are .omni
+ * packages published on GitHub (see /etc/omnios-store.conf): the listing
+ * itself is fetched at run time from <store url>/catalog.txt, so the App
+ * Store adds new apps without a new image. Get downloads <id>.omni to
+ * /tmp/omnios-store with wget, then "omx install" checks its seal and with
+ * OmniOS Defender and copies it into the user's Apps folder. Removing one
+ * deletes that file; apps that are installed in the Apps folder without
+ * being in catalog.txt (sideloaded .omni files) are listed under Installed
+ * too. Whether a package is installed is simply whether its file is there.
  *
  * Mouse: click to select; click a Get/Open/Install button for the primary
  *        action; click a card (or the hero) for the app's page; the wheel or
  *        the scrollbar moves the list. Search with the box at the top right
  *        (or press / or Ctrl+F).
  * Keys:  arrows select, Home/End, PgUp/PgDn, Enter opens the selected app's
- *        page, Space gets (installs) or removes it, Delete removes, Esc (or
- *        Backspace) leaves a page, Esc clears or leaves the search, and Esc
- *        on the main view closes the window.
+ *        page, Space gets (installs) or removes it, Delete removes, R
+ *        retries loading the catalog after a failure, Esc (or Backspace)
+ *        leaves a page, Esc clears or leaves the search, and Esc on the
+ *        main view closes the window.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -86,11 +90,12 @@
 #define DETAIL_ABOUT_Y  (DETAIL_TOP + 186)
 #define DETAIL_CARD_Y   (DETAIL_TOP + 244)
 
-#define INSTALL_MS   700LL       /* the Get/Install animation           */
 #define STORE_DL_MS  12000LL     /* download bar fills to 85% in 12 s   */
 #define STORE_TMP_DIR "/tmp/omnios-store"
+#define STORE_CATALOG STORE_TMP_DIR "/catalog.txt"
 #define STORE_CONF   "/etc/omnios-store.conf"
 #define STORE_URL_DEF "https://github.com/OmniNodeCo/OmniOS/releases/latest/download"
+#define STORE_MAX_APPS 64         /* system + catalog.txt + sideloaded apps */
 
 /* opaque colours */
 #define C_TOP_A      0x1d4ed8
@@ -132,6 +137,7 @@
 #define K_BACKSPACE OMNI_KEY_BACKSPACE
 #define K_ENTER     OMNI_KEY_ENTER
 #define K_SLASH     OMNI_KEY_SLASH
+#define K_R         OMNI_KEY_R
 #define K_SPACE     OMNI_KEY_SPACE
 #define K_KPENTER   OMNI_KEY_KPENTER
 #define K_HOME      OMNI_KEY_HOME
@@ -154,8 +160,24 @@ enum { BTN_CARD, BTN_DETAIL, BTN_HERO };
 
 struct rect { int x, y, w, h; };
 
+enum { CAT_LOADING, CAT_READY, CAT_FAILED };
+
+/* one app in the store's run-time table: the system catalog entries, the
+ * entries parsed from the remote catalog.txt and sideloaded .omni files.
+ * info points into this entry's own string buffers (see app_bind). */
+struct store_app {
+    struct omni_app_info info;
+    char id[80], name[80], category[32], summary[200];
+    char publisher[64], version[32], path[160];
+    int  from_catalog;      /* listed in the remote catalog.txt            */
+};
+
 struct store {
-    unsigned char installed[OMNI_CATALOG_MAX];
+    struct store_app app[STORE_MAX_APPS];
+    int  n_apps;
+    unsigned char installed[STORE_MAX_APPS];
+    int  cat_state;         /* catalog.txt: CAT_LOADING / READY / FAILED   */
+    int  cat_pid;           /* wget child fetching catalog.txt, or -1      */
     int  side;              /* selected sidebar entry                     */
     int  detail;            /* catalog index on the detail page, or -1    */
     int  sel, top;          /* selected item, first visible row           */
@@ -173,6 +195,30 @@ struct store {
 };
 
 static struct store g_st;
+
+static void app_bind(struct store_app *e)
+{
+    struct omni_app_info *a = &e->info;
+
+    a->id = e->id;
+    a->name = e->name;
+    a->path = e->path;
+    a->category = e->category;
+    a->summary = e->summary;
+    a->arg = NULL;
+    a->icon_px = NULL;
+    a->publisher = e->publisher;
+    a->version = e->version;
+}
+
+static int find_app_id(const struct store *s, const char *id)
+{
+    int i;
+    for (i = 0; i < s->n_apps; i++)
+        if (strcmp(s->app[i].id, id) == 0)
+            return i;
+    return -1;
+}
 
 static const struct { const char *label; char glyph; } g_side[SIDE_COUNT] = {
     { "Discover", 'A' }, { "Installed", 'a' },
@@ -270,25 +316,114 @@ static int pkg_present(const struct omni_app_info *a)
     return 1;
 }
 
-/* keep the store apps in the state file in step with the Apps folder: a
- * package that is gone is no longer installed, one put there shows up */
-static int store_reconcile(struct store *s)
+/* whether each app is installed: system apps are always there, package
+ * apps are installed when their <id>.omni is in the user's Apps folder */
+static void store_sync_installed(struct store *s)
 {
-    unsigned char before[OMNI_CATALOG_MAX];
-    int i, changed = 0;
+    int i;
 
-    memcpy(before, s->installed, sizeof(before));
-    for (i = 0; i < omni_catalog_n && i < OMNI_CATALOG_MAX; i++) {
-        const struct omni_app_info *a = &omni_catalog[i];
-        if (omni_app_store_pkg(a))
-            s->installed[i] = (unsigned char)(pkg_present(a) ? 1 : 0);
+    for (i = 0; i < s->n_apps; i++) {
+        struct store_app *e = &s->app[i];
+        if (e->info.system)
+            s->installed[i] = 1;
+        else
+            s->installed[i] = (unsigned char)(pkg_present(&e->info) ? 1 : 0);
     }
-    for (i = 0; i < OMNI_CATALOG_MAX; i++)
-        if (before[i] != s->installed[i])
-            changed = 1;
-    if (changed)
-        (void)omni_apps_save(s->installed);
-    return changed;
+}
+
+/* the system apps built into this image */
+static void catalog_load_local(struct store *s)
+{
+    int i;
+
+    s->n_apps = 0;
+    for (i = 0; i < omni_catalog_n && s->n_apps < STORE_MAX_APPS; i++) {
+        const struct omni_app_info *src = &omni_catalog[i];
+        struct store_app *e = &s->app[s->n_apps++];
+
+        memset(e, 0, sizeof(*e));
+        snprintf(e->id, sizeof(e->id), "%s", src->id ? src->id : "");
+        snprintf(e->name, sizeof(e->name), "%s", src->name ? src->name : e->id);
+        snprintf(e->category, sizeof(e->category), "%s",
+                 src->category ? src->category : "System");
+        snprintf(e->summary, sizeof(e->summary), "%s", src->summary ? src->summary : "");
+        snprintf(e->publisher, sizeof(e->publisher), "%s",
+                 src->publisher ? src->publisher : "OmniOS Team");
+        snprintf(e->version, sizeof(e->version), "%s",
+                 src->version ? src->version : "1.0");
+        snprintf(e->path, sizeof(e->path), "%s", src->path ? src->path : "");
+        e->info.color = src->color;
+        e->info.glyph = src->glyph;
+        e->info.system = src->system;
+        e->info.preinstalled = src->preinstalled;
+        e->info.rating = src->rating;
+        e->info.ratings = src->ratings;
+        e->from_catalog = 0;
+        app_bind(e);
+    }
+}
+
+/* append the .omni packages already in the user's Apps folder that the
+ * catalog doesn't know (sideloaded apps): they show up under Installed,
+ * and can be opened and removed offline */
+static void catalog_scan_local_pkgs(struct store *s)
+{
+    char dir[PATH_MAX];
+    DIR *d;
+    struct dirent *de;
+
+    omni_pkg_user_dir(dir, sizeof(dir));
+    d = opendir(dir);
+    if (!d)
+        return;
+    while ((de = readdir(d)) != NULL) {
+        size_t l = strlen(de->d_name);
+        char id[80], path[PATH_MAX + 80];
+        struct omni_pkg_info info;
+        struct store_app *e;
+        int idx;
+
+        if (l < 6 || strcmp(de->d_name + l - 5, ".omni") != 0)
+            continue;
+        if (l - 5 >= sizeof(id))
+            continue;
+        snprintf(id, sizeof(id), "%.*s", (int)(l - 5), de->d_name);
+        if (!id[0])
+            continue;
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        idx = find_app_id(s, id);
+        if (idx >= 0) {                         /* already listed: installed */
+            if (!s->app[idx].info.system)
+                s->installed[idx] = 1;
+            continue;
+        }
+        if (s->n_apps >= STORE_MAX_APPS)
+            break;
+        if (omni_pkg_read_info(path, &info) != 0)
+            continue;
+        e = &s->app[s->n_apps];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->id, sizeof(e->id), "%s", id);
+        snprintf(e->name, sizeof(e->name), "%s",
+                 info.name[0] ? info.name : id);
+        snprintf(e->category, sizeof(e->category), "%s",
+                 info.category[0] ? info.category : "OmniOS app");
+        snprintf(e->summary, sizeof(e->summary), "%s", info.description);
+        snprintf(e->publisher, sizeof(e->publisher), "%s",
+                 info.author[0] ? info.author : "OmniOS");
+        snprintf(e->version, sizeof(e->version), "%s",
+                 info.version[0] ? info.version : "1.0");
+        e->info.color = info.rgb ? info.rgb : 0x6366f1;
+        e->info.glyph = info.glyph ? info.glyph : (info.name[0] ? info.name[0] : '?');
+        e->info.system = 0;
+        e->info.preinstalled = 0;
+        e->from_catalog = 0;
+        app_bind(e);
+        s->installed[s->n_apps] = 1;
+        s->n_apps++;
+        omni_pkg_free(&info);
+    }
+    closedir(d);
 }
 
 static int app_present(const struct omni_app_info *a)
@@ -300,7 +435,7 @@ static int app_present(const struct omni_app_info *a)
 
 static void size_text(const struct store *s, int i, char *out, size_t n)
 {
-    const struct omni_app_info *a = &omni_catalog[i];
+    const struct omni_app_info *a = &s->app[i].info;
     struct stat sb;
     char p[PATH_MAX];
 
@@ -424,8 +559,8 @@ static int list_build(const struct store *s, int *ids)
     const char *cat = s->side >= SIDE_CAT_BASE ?
                       g_categories[s->side - SIDE_CAT_BASE] : "";
 
-    for (i = 0; i < omni_catalog_n && i < OMNI_CATALOG_MAX; i++) {
-        const struct omni_app_info *a = &omni_catalog[i];
+    for (i = 0; i < s->n_apps; i++) {
+        const struct omni_app_info *a = &s->app[i].info;
         int keep;
         if (mode == M_INSTALLED)
             keep = s->installed[i] != 0;
@@ -442,7 +577,7 @@ static int list_build(const struct store *s, int *ids)
 }
 
 /* the app featured on Discover: a different one each day */
-static int featured_index(void)
+static int featured_index(const struct store *s)
 {
     static const char *const ids[] = {
         "code", "browser", "defender", "calendar", "snake", "2048", "clock",
@@ -452,11 +587,11 @@ static int featured_index(void)
     int k = (int)(((day % n) + n) % n), i;
 
     for (i = 0; i < n; i++) {
-        int j = omni_app_find(ids[(k + i) % n]);
+        int j = find_app_id(s, ids[(k + i) % n]);
         if (j >= 0)
             return j;
     }
-    return 0;
+    return s->n_apps > 0 ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -578,7 +713,7 @@ static int row_buttons(const struct store *s, int app, const struct rect *row,
 {
     int bh = 30, by = row->y + (ROW_H - bh) / 2;
     int right = row->x + row->w - 14;
-    int has_rem = s->installed[app] && !omni_catalog[app].system;
+    int has_rem = s->installed[app] && !s->app[app].info.system;
 
     if (has_rem) {
         *rem_r = mkrect(right - 86, by, 86, bh);
@@ -611,7 +746,7 @@ static struct rect remove_rect(void)
 
 static void clamp_sel(struct store *s)
 {
-    int ids[OMNI_CATALOG_MAX];
+    int ids[STORE_MAX_APPS];
     int n = list_build(s, ids), cols = list_cols(s), rows = visible_rows(s);
     int row, max_top;
 
@@ -642,7 +777,7 @@ static void clamp_sel(struct store *s)
 
 static void move_sel(struct store *s, int delta)
 {
-    int ids[OMNI_CATALOG_MAX], n = list_build(s, ids);
+    int ids[STORE_MAX_APPS], n = list_build(s, ids);
     if (n <= 0)
         return;
     s->sel += delta;
@@ -651,7 +786,7 @@ static void move_sel(struct store *s, int delta)
 
 static void scroll_rows(struct store *s, int delta)
 {
-    int ids[OMNI_CATALOG_MAX], n = list_build(s, ids);
+    int ids[STORE_MAX_APPS], n = list_build(s, ids);
     int cols = list_cols(s), rows = visible_rows(s);
     int max_top = grid_total_rows(n, cols) - rows;
     int first, last;
@@ -701,7 +836,7 @@ static void open_detail(struct store *s, int app)
 
 static void close_detail(struct store *s)
 {
-    int app = s->detail, ids[OMNI_CATALOG_MAX], n, i;
+    int app = s->detail, ids[STORE_MAX_APPS], n, i;
     s->detail = -1;
     s->status[0] = '\0';
     n = list_build(s, ids);
@@ -765,10 +900,161 @@ static pid_t spawn_detached(const char *path, const char *const argv[])
     _exit(127);
 }
 
+/* ---- remote catalog: <store url>/catalog.txt ------------------------ */
+
+static char *trim(char *s)
+{
+    char *e;
+    while (*s == ' ' || *s == '\t')
+        s++;
+    e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' ||
+                     e[-1] == '\r' || e[-1] == '\n'))
+        *--e = '\0';
+    return s;
+}
+
+/* parse catalog.txt (one app per line: id, name, category, author, version,
+ * glyph, colour, description separated by tabs) into s->app: new apps are
+ * appended, known package apps get their listing refreshed; returns the
+ * number of valid entries. System apps keep their built-in listing. */
+static int catalog_parse(struct store *s)
+{
+    FILE *f = fopen(STORE_CATALOG, "r");
+    char line[1024];
+    int valid = 0;
+
+    if (!f)
+        return 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *fields[8], *p = line, *q;
+        int nf = 0, i, idx;
+        struct store_app *e;
+
+        q = strchr(line, '\n');
+        if (q)
+            *q = '\0';
+        q = strchr(line, '\r');
+        if (q)
+            *q = '\0';
+        p = trim(line);
+        if (!*p || *p == '#')
+            continue;
+        fields[nf++] = p;
+        while (nf < 8 && (p = strchr(p, '\t')) != NULL) {
+            *p++ = '\0';
+            fields[nf++] = p;
+        }
+        if (nf < 2)
+            continue;
+        for (i = 0; i < nf; i++)
+            fields[i] = trim(fields[i]);
+        for (i = nf; i < 8; i++)
+            fields[i] = "";
+        if (!fields[0][0] || !fields[1][0])
+            continue;
+
+        idx = find_app_id(s, fields[0]);
+        if (idx >= 0) {
+            if (s->app[idx].info.system)
+                continue;
+            e = &s->app[idx];
+        } else {
+            if (s->n_apps >= STORE_MAX_APPS)
+                break;
+            e = &s->app[s->n_apps];
+            memset(e, 0, sizeof(*e));
+        }
+        snprintf(e->id, sizeof(e->id), "%s", fields[0]);
+        snprintf(e->name, sizeof(e->name), "%s", fields[1]);
+        snprintf(e->category, sizeof(e->category), "%s",
+                 fields[2][0] ? fields[2] : "Other");
+        snprintf(e->publisher, sizeof(e->publisher), "%s",
+                 fields[3][0] ? fields[3] : "OmniOS");
+        snprintf(e->version, sizeof(e->version), "%s",
+                 fields[4][0] ? fields[4] : "1.0");
+        snprintf(e->summary, sizeof(e->summary), "%s", fields[7]);
+        e->info.color = omni_pkg_color(fields[6]);
+        if (!e->info.color)
+            e->info.color = 0x3b82f6;
+        e->info.glyph = fields[5][0] ? fields[5][0] :
+                        (e->name[0] ? e->name[0] : '?');
+        e->info.system = 0;
+        e->info.preinstalled = 0;
+        e->from_catalog = 1;
+        app_bind(e);
+        if (idx < 0)
+            s->n_apps++;
+        valid++;
+    }
+    fclose(f);
+    return valid;
+}
+
+/* start fetching catalog.txt with wget in the background; 0 if it started */
+static int catalog_fetch_start(struct store *s)
+{
+    char url[640];
+    const char *av[8];
+    pid_t pid;
+
+    mkdir_p(STORE_TMP_DIR);
+    unlink(STORE_CATALOG);
+    snprintf(url, sizeof(url), "%s/catalog.txt", store_url());
+    av[0] = "wget";
+    av[1] = "-q";
+    av[2] = "-T";
+    av[3] = "30";
+    av[4] = "-O";
+    av[5] = STORE_CATALOG;
+    av[6] = url;
+    av[7] = NULL;
+    pid = spawn_detached("/bin/wget", av);
+    if (pid < 0) {
+        s->cat_state = CAT_FAILED;
+        s->cat_pid = -1;
+        return -1;
+    }
+    s->cat_state = CAT_LOADING;
+    s->cat_pid = (int)pid;
+    return 0;
+}
+
+/* collect the catalog fetch: parse it on success, mark a failure for R to
+ * retry; returns 1 when something visible changed */
+static int catalog_tick(struct store *s)
+{
+    int st = 0, ok, n;
+    pid_t r;
+
+    if (s->cat_pid <= 0)
+        return 0;
+    r = waitpid((pid_t)s->cat_pid, &st, WNOHANG);
+    if (r == 0)
+        return 0;
+    if (r < 0 && errno == EINTR)
+        return 0;
+    s->cat_pid = -1;
+    ok = r > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    n = ok ? catalog_parse(s) : 0;
+    if (n > 0) {
+        s->cat_state = CAT_READY;
+        s->status[0] = '\0';
+        store_sync_installed(s);
+        clamp_sel(s);
+    } else {
+        s->cat_state = CAT_FAILED;
+        snprintf(s->status, sizeof(s->status),
+                 "Couldn't load the App Store catalog. Press R to try again.");
+    }
+    unlink(STORE_CATALOG);
+    return 1;
+}
+
 /* start downloading a store app's package with wget; 0 if it started */
 static int store_download_start(struct store *s, int app)
 {
-    const struct omni_app_info *a = &omni_catalog[app];
+    const struct omni_app_info *a = &s->app[app].info;
     char tmp[PATH_MAX], url[768];
     const char *av[8];
     pid_t pid;
@@ -806,7 +1092,7 @@ static int store_download_start(struct store *s, int app)
  * copy into the user's Apps folder); 0 if it started */
 static int store_omx_install(struct store *s, int app)
 {
-    const struct omni_app_info *a = &omni_catalog[app];
+    const struct omni_app_info *a = &s->app[app].info;
     char tmp[PATH_MAX];
     const char *av[4];
     pid_t pid;
@@ -826,9 +1112,9 @@ static int store_omx_install(struct store *s, int app)
 /* end the busy state: throw the temporary download away and re-clamp */
 static void finish_busy(struct store *s)
 {
-    if (s->busy_i >= 0 && s->busy_i < omni_catalog_n) {
+    if (s->busy_i >= 0 && s->busy_i < s->n_apps) {
         char tmp[PATH_MAX];
-        dl_path(&omni_catalog[s->busy_i], tmp, sizeof(tmp));
+        dl_path(&s->app[s->busy_i].info, tmp, sizeof(tmp));
         unlink(tmp);
     }
     s->busy_i = -1;
@@ -839,53 +1125,14 @@ static void finish_busy(struct store *s)
     clamp_sel(s);
 }
 
-/* install (want = 1) or remove (want = 0) a built-in app i; sets the
- * status line. Returns 1 if the installed set changed. */
-static int store_set(struct store *s, int i, int want)
-{
-    const struct omni_app_info *a = &omni_catalog[i];
-
-    if (omni_app_store_pkg(a))
-        return 0;               /* store packages: see install_tick/remove_action */
-    if (a->system) {
-        snprintf(s->status, sizeof(s->status),
-                 "%s is part of OmniOS and is always installed.", a->name);
-        return 0;
-    }
-    if (want && !app_present(a)) {
-        snprintf(s->status, sizeof(s->status),
-                 "%s is not included in this OmniOS image.", a->name);
-        return 0;
-    }
-    if (s->installed[i] == want) {
-        snprintf(s->status, sizeof(s->status), "%s is %s.", a->name,
-                 want ? "already installed" : "not installed");
-        return 0;
-    }
-    s->installed[i] = (unsigned char)want;
-    if (omni_apps_save(s->installed) != 0) {
-        s->installed[i] = (unsigned char)!want;
-        snprintf(s->status, sizeof(s->status), "Couldn't save: %s",
-                 strerror(errno));
-        return 0;
-    }
-    if (want)
-        snprintf(s->status, sizeof(s->status),
-                 "%s was installed. You'll find it in the Start menu.", a->name);
-    else
-        snprintf(s->status, sizeof(s->status),
-                 "%s was removed from the Start menu.", a->name);
-    return 1;
-}
-
 static void spawn_app(struct omni_client_conn *conn, struct store *s, int app)
 {
-    const struct omni_app_info *a = &omni_catalog[app];
+    const struct omni_app_info *a = &s->app[app].info;
     const char *av[4];
     pid_t pid;
 
     (void)conn;                 /* its fd is close-on-exec (see main) */
-    if (omni_app_store_pkg(a)) {
+    if (!a->system) {           /* an .omni package in the user's Apps folder */
         char p[PATH_MAX];
         pkg_path(a, p, sizeof(p));
         if (!s->installed[app] || !pkg_present(a)) {
@@ -923,7 +1170,7 @@ static void open_action(struct omni_client_conn *conn, struct store *s, int app)
 static void primary_action(struct omni_client_conn *conn, struct store *s,
                            int app)
 {
-    const struct omni_app_info *a = &omni_catalog[app];
+    const struct omni_app_info *a = &s->app[app].info;
 
     if (s->busy_i >= 0)
         return;
@@ -936,28 +1183,39 @@ static void primary_action(struct omni_client_conn *conn, struct store *s,
                  "%s is part of OmniOS and is always installed.", a->name);
         return;
     }
-    if (omni_app_store_pkg(a)) {
-        /* download from GitHub; install_tick() runs omx install after */
-        (void)store_download_start(s, app);
-        return;
+    /* download from GitHub; install_tick() runs omx install after */
+    (void)store_download_start(s, app);
+}
+
+/* drop app from the table (a sideloaded package that isn't in the catalog
+ * after it is removed) */
+static void remove_entry(struct store *s, int app)
+{
+    int i;
+
+    if (s->detail == app)
+        s->detail = -1;
+    else if (s->detail > app)
+        s->detail--;
+    if (s->busy_i == app)
+        s->busy_i = -1;
+    else if (s->busy_i > app)
+        s->busy_i--;
+    for (i = app; i + 1 < s->n_apps; i++) {
+        s->app[i] = s->app[i + 1];
+        s->installed[i] = s->installed[i + 1];
     }
-    if (!app_present(a)) {
-        snprintf(s->status, sizeof(s->status),
-                 "%s is not included in this OmniOS image.", a->name);
-        return;
-    }
-    /* animate the install; install_tick() saves it when the bar fills */
-    s->busy_i = app;
-    s->busy_progress = 0;
-    s->busy_t0 = now_ms();
-    snprintf(s->status, sizeof(s->status), "Installing %s...", a->name);
+    s->n_apps--;
+    for (i = 0; i < s->n_apps; i++)
+        app_bind(&s->app[i]);
 }
 
 static void remove_action(struct omni_client_conn *s_notused, struct store *s,
                           int app)
 {
     (void)s_notused;
-    const struct omni_app_info *a = &omni_catalog[app];
+    const struct omni_app_info *a = &s->app[app].info;
+    char p[PATH_MAX];
 
     if (a->system) {
         snprintf(s->status, sizeof(s->status),
@@ -968,32 +1226,26 @@ static void remove_action(struct omni_client_conn *s_notused, struct store *s,
         snprintf(s->status, sizeof(s->status), "%s is not installed.", a->name);
         return;
     }
-    if (omni_app_store_pkg(a)) {            /* delete the package, then unmark */
-        char p[PATH_MAX];
-        pkg_path(a, p, sizeof(p));
-        if (unlink(p) != 0 && errno != ENOENT) {
-            snprintf(s->status, sizeof(s->status), "Couldn't remove %s: %s",
-                     a->name, strerror(errno));
-            return;
-        }
-        s->installed[app] = 0;
-        if (omni_apps_save(s->installed) != 0) {
-            s->installed[app] = 1;
-            snprintf(s->status, sizeof(s->status), "Couldn't save: %s",
-                     strerror(errno));
-            return;
-        }
-        snprintf(s->status, sizeof(s->status), "%s was uninstalled.", a->name);
-        if (s->detail == app && store_mode(s) == M_INSTALLED)
-            s->detail = -1;
-        clamp_sel(s);
+    pkg_path(a, p, sizeof(p));
+    if (unlink(p) != 0 && errno != ENOENT) {
+        snprintf(s->status, sizeof(s->status), "Couldn't remove %s: %s",
+                 a->name, strerror(errno));
         return;
     }
-    if (store_set(s, app, 0)) {
-        if (s->detail == app && store_mode(s) == M_INSTALLED)
-            s->detail = -1;
-        clamp_sel(s);
+    {
+        char name[80];
+        int listed = s->app[app].from_catalog;
+        snprintf(name, sizeof(name), "%s", a->name);
+        if (listed) {
+            s->installed[app] = 0;
+            if (s->detail == app && store_mode(s) == M_INSTALLED)
+                s->detail = -1;
+        } else {
+            remove_entry(s, app);
+        }
+        snprintf(s->status, sizeof(s->status), "%s was uninstalled.", name);
     }
+    clamp_sel(s);
 }
 
 /* advance the install animation / store download from the clock; returns 1
@@ -1004,39 +1256,18 @@ static int install_tick(struct store *s)
     long long el;
     pid_t r;
 
-    if (app < 0)
+    if (app < 0 || app >= s->n_apps)
         return 0;
 
-    if (!omni_app_store_pkg(&omni_catalog[app])) {  /* built-in: 700 ms bar */
-        el = now_ms() - s->busy_t0;
-        p = (int)(el * 100 / INSTALL_MS);
-        if (p < 0)
-            p = 0;
-        if (p > 100)
-            p = 100;
-        if (p == s->busy_progress)
-            return 0;
-        s->busy_progress = p;
-        if (p >= 100) {
-            s->busy_i = -1;
-            s->busy_progress = 0;
-            s->blink = 1;
-            if (!store_set(s, app, 1)) {
-                /* it failed; the status line explains why */
-            }
-            clamp_sel(s);
-        }
-        return 1;
-    }
-
-    /* store app: wget downloads the package, then omx install checks it
-     * (seal, OmniOS Defender) and copies it into the Apps folder */
+    /* wget downloads the package, then omx install checks it (seal,
+     * OmniOS Defender) and copies it into the Apps folder */
     if (s->busy_pid <= 0) {
-        const struct omni_app_info *a = &omni_catalog[app];
+        char name[80];
+        snprintf(name, sizeof(name), "%s", s->app[app].name);
         finish_busy(s);
         snprintf(s->status, sizeof(s->status),
                  "Couldn't download %s. Check your connection and try again.",
-                 a->name);
+                 name);
         return 1;
     }
     r = waitpid((pid_t)s->busy_pid, &st, WNOHANG);
@@ -1060,7 +1291,7 @@ static int install_tick(struct store *s)
     s->busy_pid = -1;                           /* this child is collected */
 
     if (s->busy_stage == 0) {                   /* wget finished */
-        const struct omni_app_info *a = &omni_catalog[app];
+        const struct omni_app_info *a = &s->app[app].info;
         char tmp[PATH_MAX];
         struct stat sb;
 
@@ -1087,32 +1318,23 @@ static int install_tick(struct store *s)
 
     /* omx install finished */
     {
-        const struct omni_app_info *a = &omni_catalog[app];
-        char pp[PATH_MAX];
+        const struct omni_app_info *a = &s->app[app].info;
+        char pp[PATH_MAX], name[80];
         int ok = r > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && pkg_present(a);
 
+        snprintf(name, sizeof(name), "%s", a->name);
         pkg_path(a, pp, sizeof(pp));
         if (ok) {
             s->installed[app] = 1;
-            if (omni_apps_save(s->installed) != 0) {
-                int e = errno;
-                s->installed[app] = 0;
-                unlink(pp);
-                finish_busy(s);
-                snprintf(s->status, sizeof(s->status), "Couldn't save: %s",
-                         strerror(e));
-                return 1;
-            }
             finish_busy(s);
             snprintf(s->status, sizeof(s->status),
-                     "%s was installed. You'll find it in the Start menu.",
-                     a->name);
+                     "%s was installed. You'll find it in the Start menu.", name);
         } else {
             unlink(pp);                         /* nothing half-installed stays */
             finish_busy(s);
             snprintf(s->status, sizeof(s->status),
                      "Couldn't install %s: the download didn't pass OmniOS's safety check.",
-                     a->name);
+                     name);
         }
     }
     return 1;
@@ -1132,7 +1354,7 @@ static int vtext_y(int y, int h, int size)
 static void draw_app_button(struct omni_client_conn *c, struct store *s,
                             int app, const struct rect *r, int kind)
 {
-    const struct omni_app_info *a = &omni_catalog[app];
+    const struct omni_app_info *a = &s->app[app].info;
     int present = app_present(a), installed = s->installed[app] != 0;
     int busy = s->busy_i == app, hot = ptr_in(s, r);
     int radius = kind == BTN_DETAIL ? 10 : r->h / 2;
@@ -1215,7 +1437,7 @@ static void draw_app_button(struct omni_client_conn *c, struct store *s,
 static void draw_card(struct omni_client_conn *c, struct store *s, int app,
                       int idx, const struct rect *r)
 {
-    const struct omni_app_info *a = &omni_catalog[app];
+    const struct omni_app_info *a = &s->app[app].info;
     int selected = idx == s->sel, hovered = ptr_in(s, r);
     int installed = s->installed[app] != 0;
     uint32_t outer = selected ? C_BLUE : hovered ? C_BLUE_TINT2 : C_BORDER;
@@ -1255,7 +1477,7 @@ static void draw_card(struct omni_client_conn *c, struct store *s, int app,
 static void draw_row(struct omni_client_conn *c, struct store *s, int app,
                      int idx, const struct rect *r)
 {
-    const struct omni_app_info *a = &omni_catalog[app];
+    const struct omni_app_info *a = &s->app[app].info;
     int selected = idx == s->sel, hovered = ptr_in(s, r);
     uint32_t outer = selected ? C_BLUE : hovered ? C_BLUE_TINT2 : C_BORDER;
     int inset = selected ? 2 : 1;
@@ -1401,12 +1623,17 @@ static void draw_empty(struct omni_client_conn *c, struct store *s,
 static void draw_discover(struct omni_client_conn *c, struct store *s,
                           const int *ids, int n, int rows, int cols)
 {
-    int fa = featured_index();
-    const struct omni_app_info *a = &omni_catalog[fa];
+    int fa = featured_index(s);
+    const struct omni_app_info *a = fa >= 0 ? &s->app[fa].info : NULL;
     struct rect hr = hero_rect(), hb = hero_button_rect();
     int hot = ptr_in(s, &hr), installed_n = 0, i;
     char meta[200], rt[64];
 
+    if (!a) {
+        draw_empty(c, s, "Loading the App Store catalog",
+                   "Apps published for OmniOS will appear here in a moment.");
+        return;
+    }
     omni_client_rfill(c, hr.x, hr.y, hr.w, hr.h, 16, C_HERO);
     /* soft decorative glows, kept inside the rounded corners */
     omni_client_rfill(c, hr.x + hr.w - 210, hr.y + 20, 160, 100, 50,
@@ -1447,7 +1674,7 @@ static void draw_discover(struct omni_client_conn *c, struct store *s,
 
 static void draw_detail(struct omni_client_conn *c, struct store *s, int app)
 {
-    const struct omni_app_info *a = &omni_catalog[app];
+    const struct omni_app_info *a = &s->app[app].info;
     int present = app_present(a), installed = s->installed[app] != 0;
     struct rect back = back_rect(), pr = primary_rect(), rr = remove_rect();
     int bhot = ptr_in(s, &back), show_remove = installed && !a->system;
@@ -1550,15 +1777,10 @@ static void draw_detail(struct omni_client_conn *c, struct store *s, int app)
                 lab = "Status";
                 if (a->system)
                     snprintf(val, sizeof(val), "Built in to OmniOS");
-                else if (omni_app_store_pkg(a))
-                    snprintf(val, sizeof(val), "%s",
-                             installed ? "Installed" : "Available to install");
-                else if (installed)
-                    snprintf(val, sizeof(val), "%s",
-                             present ? "Installed" : "Installed (not in this image)");
                 else
                     snprintf(val, sizeof(val), "%s",
-                             present ? "Not installed" : "Not available in this image");
+                             installed ? "Installed" : "Available to install");
+                (void)present;
                 break;
             }
             omni_client_ftext(c, INNER_X + 20, ry + 7, 110, OMNI_ALIGN_LEFT,
@@ -1649,11 +1871,16 @@ static void draw_footer(struct omni_client_conn *c, struct store *s)
 
     if (s->busy_i >= 0) {
         snprintf(line, sizeof(line), "Installing %s...  %d%%",
-                 omni_catalog[s->busy_i].name, s->busy_progress);
+                 s->app[s->busy_i].name, s->busy_progress);
         text = line;
         strong = 1;
     } else if (s->status[0]) {
         text = s->status;
+        strong = 1;
+    } else if (s->cat_state == CAT_LOADING) {
+        text = "Loading the App Store catalog...";
+    } else if (s->cat_state == CAT_FAILED) {
+        text = "Couldn't load the App Store catalog. Press R to try again.";
         strong = 1;
     } else if (s->detail >= 0) {
         text = "Esc goes back  -  Enter installs or opens  -  Delete removes  -  click Back";
@@ -1671,10 +1898,10 @@ static void draw_footer(struct omni_client_conn *c, struct store *s)
 
 static void store_draw(struct omni_client_conn *c, struct store *s)
 {
-    int ids[OMNI_CATALOG_MAX], n, mode, rows, cols;
+    int ids[STORE_MAX_APPS], n, mode, rows, cols;
     char title[160], meta[64];
 
-    if (s->detail >= omni_catalog_n)
+    if (s->detail >= s->n_apps)
         s->detail = -1;
     if (s->side < 0 || s->side >= SIDE_COUNT)
         s->side = 0;
@@ -1773,7 +2000,7 @@ static void on_click(struct omni_client_conn *conn, struct store *s, int x,
         } else if (rect_has(&pr, x, y)) {
             primary_action(conn, s, app);
         } else if (rect_has(&rr, x, y) && s->installed[app] &&
-                   !omni_catalog[app].system) {
+                   !s->app[app].info.system) {
             remove_action(conn, s, app);
         }
         return;
@@ -1788,7 +2015,7 @@ static void on_click(struct omni_client_conn *conn, struct store *s, int x,
     }
 
     {
-        int ids[OMNI_CATALOG_MAX], n = list_build(s, ids);
+        int ids[STORE_MAX_APPS], n = list_build(s, ids);
         int mode = store_mode(s), hit;
 
         if (scrollbar_click(s, n, x, y))
@@ -1797,7 +2024,7 @@ static void on_click(struct omni_client_conn *conn, struct store *s, int x,
         if (mode == M_DISCOVER) {           /* the featured app */
             struct rect hr = hero_rect(), hb = hero_button_rect();
             if (rect_has(&hr, x, y)) {
-                int fa = featured_index();
+                int fa = featured_index(s);
                 if (rect_has(&hb, x, y))
                     primary_action(conn, s, fa);
                 else
@@ -1896,8 +2123,20 @@ static int on_key(struct omni_client_conn *conn, struct store *s,
         return 0;
     }
 
+    /* R tries the catalog fetch again after it failed */
+    if ((key == K_R || ch == 'r' || ch == 'R') && s->cat_state == CAT_FAILED) {
+        if (catalog_fetch_start(s) == 0) {
+            snprintf(s->status, sizeof(s->status),
+                     "Loading the App Store catalog...");
+        } else {
+            snprintf(s->status, sizeof(s->status),
+                     "Couldn't load the App Store catalog. Press R to try again.");
+        }
+        return 0;
+    }
+
     {
-        int ids[OMNI_CATALOG_MAX], n = list_build(s, ids);
+        int ids[STORE_MAX_APPS], n = list_build(s, ids);
         int cols = list_cols(s), rows = visible_rows(s);
 
         switch (key) {
@@ -1998,16 +2237,21 @@ int main(void)
     s->detail = -1;
     s->busy_i = -1;
     s->busy_pid = -1;
+    s->cat_state = CAT_LOADING;
+    s->cat_pid = -1;
     s->blink = 1;
-    omni_apps_load(s->installed);
-    store_reconcile(s);                         /* state follows the Apps folder */
+    catalog_load_local(s);                      /* system apps first          */
+    catalog_scan_local_pkgs(s);                 /* then sideloaded .omni apps */
+    store_sync_installed(s);
     clamp_sel(s);
+    (void)catalog_fetch_start(s);               /* catalog.txt from GitHub    */
     store_draw(&conn, s);
 
     for (;;) {
         struct omni_client_event e;
         struct pollfd pf;
-        int timeout = s->busy_i >= 0 ? 20 : (s->search_focus ? 500 : -1);
+        int timeout = (s->busy_i >= 0 || s->cat_pid > 0) ? 20 :
+                      (s->search_focus ? 500 : -1);
         int pr, changed = 0, quit = 0, r;
 
         pf.fd = conn.fd;
@@ -2068,11 +2312,13 @@ int main(void)
         }
         if (quit)
             break;
+        if (catalog_tick(s))
+            changed = 1;
         if (s->busy_i >= 0 && install_tick(s))
             changed = 1;
-        if (s->busy_pid <= 0)                   /* reap apps we opened; the */
-            while (waitpid(-1, NULL, WNOHANG) > 0)  /* download/install is busy_pid */
-                ;
+        if (s->busy_pid <= 0 && s->cat_pid <= 0)  /* reap apps we opened; the */
+            while (waitpid(-1, NULL, WNOHANG) > 0) /* download/install/catalog fetch */
+                ;                                  /* has its own child pid */
         if (changed)
             store_draw(&conn, s);
     }

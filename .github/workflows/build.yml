@@ -165,7 +165,7 @@ jobs:
             build/out/*.iso.sha256
             build/out/*.vmx
             build/out/omnios-bzImage-*
-            build/out/store/*.omni
+            build/out/store/*
           retention-days: 30
 
       - name: Show ISO checksum

@@ -142,6 +142,6 @@ jobs:
             build/out/omnios-bzImage-*
             build/out/omnios-update.txt
             build/out/omnios-defs.txt
-            build/out/store/*.omni
+            build/out/store/*
           draft: false
           prerelease: false

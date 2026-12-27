@@ -156,14 +156,13 @@ def main():
     # ominit            the PID-1 init (replaces BusyBox init)
     # omnios-desktop    the desktop shell (window manager + display server)
     # omnios-*          bundled desktop apps
-    # (the App Store's apps - Task Manager, Clock, Calendar and the games -
-    # are not part of the image: they come as .omni packages, see
-    # tools/make-store.py, and the App Store downloads them from GitHub)
+    # (the App Store's apps - Browser, OmniOS Code, Text Editor, Calculator,
+    # System Info, Task Manager, Clock, Calendar and the games - are not part
+    # of the image: they come as .omni packages, see tools/make-store.py, and
+    # the App Store downloads them from GitHub)
     for b in ("ominit", "omnios-desktop", "omnios-term", "omnios-files",
-              "omnios-calc", "omnios-edit", "omnios-sysinfo", "omnios-about",
-              "omnios-store", "omnios-settings", "omnios-update",
-              "omnios-browser", "omx", "omnios-code", "omnios-defender",
-              "omnios-install"):
+              "omnios-about", "omnios-store", "omnios-settings",
+              "omnios-update", "omx", "omnios-defender", "omnios-install"):
         s = os.path.join(OS_BIN, b)
         if os.path.exists(s):
             dst = os.path.join(OUT, "usr", "bin", b)
