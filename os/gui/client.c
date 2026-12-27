@@ -288,27 +288,55 @@ int omni_client_textt_box(struct omni_client_conn *c, int x, int y, int w, int a
  * desktop reads it when it gets to the BLIT line, maybe after more have
  * been sent, and then deletes it */
 /* pixels go through a file in /tmp (the server deletes it after reading) */
+static int write_all(int fd, const void *buf, size_t len)
+{
+    const char *p = buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
 static int send_pixels(struct omni_client_conn *c, const char *verb, int nnum, long *num,
                        int w, int h, const uint32_t *px, int stride)
 {
     static unsigned seq;
     char path[64], line[OMNI_PROTO_MAX_LINE];
-    int fd, j;
+    int fd, rc = -1;
+    size_t row = (size_t)w * sizeof(uint32_t);
     if (c->fd < 0 || c->win <= 0 || w <= 0 || h <= 0 || !px)
         return -1;
     snprintf(path, sizeof(path), "/tmp/.omni-blit-%d-%u", (int)getpid(), seq++);
     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0)
         return -1;
-    for (j = 0; j < h; j++) {
-        size_t n = (size_t)w * sizeof(uint32_t);
-        if (pwrite(fd, px + (size_t)j * (size_t)stride, n, (off_t)j * (off_t)n) != (ssize_t)n) {
-            close(fd);
-            unlink(path);
-            return -1;
+    if (stride == w || h == 1) {
+        rc = write_all(fd, px, row * (size_t)h);
+    } else {
+        uint32_t *packed = malloc(row * (size_t)h);
+        if (packed) {
+            int j;
+            for (j = 0; j < h; j++)
+                memcpy(packed + (size_t)j * (size_t)w,
+                       px + (size_t)j * (size_t)stride, row);
+            rc = write_all(fd, packed, row * (size_t)h);
+            free(packed);
         }
     }
     close(fd);
+    if (rc < 0) {
+        unlink(path);
+        return -1;
+    }
     proto_build_text(line, sizeof(line), verb, nnum, num, path);
     return proto_send(c->fd, line);
 }

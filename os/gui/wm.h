@@ -85,6 +85,11 @@ struct omni_wm {
     /* set by client drawing commands; the shell repaints once per loop
      * pass instead of once per message (omni_wm_paint() clears it)     */
     int    dirty;
+    /* content damage: the screen rectangle of the latest surface-only
+     * drawing (kept apart from dirty so the shell can patch just that
+     * rectangle without recomposing the whole frame)                    */
+    int    cdmg, cdmg_x, cdmg_y, cdmg_w, cdmg_h;
+    struct omni_win *cdmg_win;
 
     int    pointer_x, pointer_y;
     int    button_down, button_which;
@@ -123,9 +128,18 @@ void omni_wm_wheel(struct omni_wm *wm, int x, int y, int btn);
 int  omni_wm_motion(struct omni_wm *wm, int x, int y);
 int  omni_wm_key(struct omni_wm *wm, int key, int pressed, char ch);
 
-/* redraw everything (clears wm->dirty). Input and protocol handling only
- * set wm->dirty; the shell paints once per event-loop pass. */
+/* redraw everything (clears wm->dirty and pending content damage). Input
+ * and protocol handling only set wm->dirty; the shell paints once per
+ * event-loop pass. */
 void omni_wm_paint(struct omni_wm *wm);
+
+/* Fast path for a surface-only update: when the pending content damage
+ * belongs to the one visible, solid, frontmost window and stays clear of
+ * its border/rounded corners, copy just that client rectangle from the
+ * window's backing store onto the screen, clear the damage and return 1
+ * with the updated screen rectangle in *x,*y,*w,*h. Returns 0 (leaving
+ * the damage in place) when a full omni_wm_paint() is needed instead. */
+int  omni_wm_content_patch(struct omni_wm *wm, int *x, int *y, int *w, int *h);
 
 /* a window's icon at size x size: the app's own (APPICON / WICON), else
  * the icon_for hook's, else its initial */

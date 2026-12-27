@@ -364,6 +364,10 @@ void omni_wm_close(struct omni_wm *wm, struct omni_win *w)
             break;
         }
     }
+    if (wm->cdmg_win == w) {
+        wm->cdmg = 0;
+        wm->cdmg_win = NULL;
+    }
     free(w->surface.bits);
     free(w->icon_px);
     th_cache_free(&g_glass_cache[w - wm->wins]);
@@ -636,6 +640,8 @@ void omni_wm_paint(struct omni_wm *wm)
     int i;
 
     wm->dirty = 0;
+    wm->cdmg = 0;
+    wm->cdmg_win = NULL;
 
     /* desktop background: shell-provided wallpaper, else built-in gradient */
     if (wm->draw_background)
@@ -753,6 +759,104 @@ static int tmp_pixels_ok(const char *path, int w, int h)
            w > 0 && h > 0 && w <= 8192 && h <= 8192;
 }
 
+/* scratch buffer for reading BLIT pixel files in big chunks */
+static uint32_t *g_blit_buf;
+static size_t g_blit_cap;
+
+/* Record that the window's surface rectangle (sx,sy,sw,sh) changed.
+ * Clipped to the part of the surface the window actually shows (client
+ * area) and stored in screen coordinates. */
+static void content_damage(struct omni_wm *wm, struct omni_win *w,
+                           int sx, int sy, int sw, int sh)
+{
+    struct raster *s = &w->surface;
+    int cw = w->w < s->w ? w->w : s->w;
+    int ch = w->h - OMNI_WM_TITLE_H;
+    int x0, y0, x1, y1;
+
+    if (ch > s->h)
+        ch = s->h;
+    if (cw <= 0 || ch <= 0)
+        return;
+    if (sx < 0) { sw += sx; sx = 0; }
+    if (sy < 0) { sh += sy; sy = 0; }
+    if (sx + sw > cw) sw = cw - sx;
+    if (sy + sh > ch) sh = ch - sy;
+    if (sw <= 0 || sh <= 0)
+        return;
+
+    x0 = w->x + sx;
+    y0 = w->y + OMNI_WM_TITLE_H + sy;
+    x1 = x0 + sw;
+    y1 = y0 + sh;
+    if (wm->cdmg && wm->cdmg_win != w) {
+        /* two windows changed before the frame was composed: the fast
+         * path tracks one window, so let the next paint redraw them all */
+        wm->dirty = 1;
+        return;
+    }
+    if (!wm->cdmg) {
+        wm->cdmg = 1;
+        wm->cdmg_win = w;
+        wm->cdmg_x = x0;
+        wm->cdmg_y = y0;
+        wm->cdmg_w = sw;
+        wm->cdmg_h = sh;
+        return;
+    }
+    if (x0 < wm->cdmg_x) wm->cdmg_x = x0;
+    if (y0 < wm->cdmg_y) wm->cdmg_y = y0;
+    if (x1 > wm->cdmg_x + wm->cdmg_w) wm->cdmg_w = x1 - wm->cdmg_x;
+    if (y1 > wm->cdmg_y + wm->cdmg_h) wm->cdmg_h = y1 - wm->cdmg_y;
+}
+
+int omni_wm_content_patch(struct omni_wm *wm, int *x, int *y, int *w, int *h)
+{
+    const int T = OMNI_WM_TITLE_H, R = WM_RADIUS;
+    struct omni_win *win = wm->cdmg_win, *vis = NULL;
+    int i, nvis = 0, cx0, cy0, cx1, cy1, px, py, pw, ph, sx, sy;
+
+    if (!wm->cdmg || !win || wm->dirty || win->minimized)
+        return 0;
+    if (win->glass != OMNI_GLASS_OFF)
+        return 0;
+    for (i = 0; i < wm->nwin; i++) {
+        if (wm->order[i]->minimized)
+            continue;
+        vis = wm->order[i];
+        nvis++;
+    }
+    if (nvis != 1 || vis != win || wm->nwin < 1 || wm->order[0] != win)
+        return 0;
+
+    cx0 = win->x;
+    cy0 = win->y + T;
+    cx1 = win->x + win->w;
+    cy1 = win->y + win->h;
+    px = wm->cdmg_x;
+    py = wm->cdmg_y;
+    pw = wm->cdmg_w;
+    ph = wm->cdmg_h;
+    /* stay off the hairline outline and the rounded corners */
+    if (px <= cx0 || py < cy0 || px + pw >= cx1 || py + ph >= cy1)
+        return 0;
+    if (py + ph > cy1 - R && (px < cx0 + R || px + pw > cx1 - R))
+        return 0;
+    sx = px - cx0;
+    sy = py - cy0;
+    if (sx < 0 || sy < 0 || sx + pw > win->surface.w || sy + ph > win->surface.h)
+        return 0;
+
+    raster_blit_clip(&wm->screen, &win->surface, cx0 + sx, cy0 + sy,
+                     sx, sy, pw, ph);
+    wm->cdmg = 0;
+    *x = px;
+    *y = py;
+    *w = pw;
+    *h = ph;
+    return 1;
+}
+
 static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
 {
     struct proto_msg m;
@@ -834,7 +938,7 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
         struct raster *s = &cl->win->surface;
         uint32_t c = m.text[0] ? parse_color(m.text) : OMNI_COLOR_FACE;
         raster_fill(s, 0, 0, s->w, s->h, c);
-        wm->dirty = 1;
+        content_damage(wm, cl->win, 0, 0, s->w, s->h);
     } else if (strcmp(m.verb, "FILL") == 0) {
         struct raster *s = &cl->win->surface;
         uint32_t c;
@@ -842,7 +946,8 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
         c = parse_color(m.text);
         raster_fill(s, (int)m.num[1], (int)m.num[2],
                     (int)m.num[3], (int)m.num[4], c);
-        wm->dirty = 1;
+        content_damage(wm, cl->win, (int)m.num[1], (int)m.num[2],
+                       (int)m.num[3], (int)m.num[4]);
     } else if (strcmp(m.verb, "RFILL") == 0) {
         /* RFILL win x y w h radius color: anti-aliased rounded rect */
         struct raster *s = &cl->win->surface;
@@ -857,7 +962,7 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
             th_round_rect(s, (int)m.num[1], (int)m.num[2], rw, rh, rad,
                           c & 0xffffff, c >> 24);
         }
-        wm->dirty = 1;
+        content_damage(wm, cl->win, (int)m.num[1], (int)m.num[2], rw, rh);
     } else if (strcmp(m.verb, "GRAD") == 0) {
         /* GRAD win x y w h c0 c1 vertical: linear gradient (decimal
          * colours) -- one message instead of dozens of FILL bands */
@@ -882,7 +987,8 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
                 row[i] = a << 24 | (mix_rgb(c0, c1, t) & 0xffffff);
             }
         }
-        wm->dirty = 1;
+        if (i1 > i0 && j1 > j0)
+            content_damage(wm, cl->win, gx + i0, gy + j0, i1 - i0, j1 - j0);
     } else if (strcmp(m.verb, "ICON") == 0) {
         /* ICON win x y size rgb glyph: the gradient app icon of the
          * taskbar and Start menu (rgb decimal, glyph an ASCII code) */
@@ -895,7 +1001,7 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
         if (size > 128) size = 128;
         th_icon(&cl->win->surface, (int)m.num[1], (int)m.num[2], size,
                 (uint32_t)m.num[4] & 0xffffff, glyph >= 32 ? glyph : '?');
-        wm->dirty = 1;
+        content_damage(wm, cl->win, (int)m.num[1], (int)m.num[2], size, size);
     } else if (strcmp(m.verb, "TEXT2") == 0 || strcmp(m.verb, "TEXTT") == 0) {
         /* TEXT2 win x y fg text: 16 px smoothed text; TEXTT: 8 px.
          * Both transparent (drawn over what is there). */
@@ -903,11 +1009,15 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
         uint32_t fg;
         if (m.n < 4) { send_line(cl->fd, "ERR TEXT2/TEXTT x y fg text\n"); return 0; }
         fg = (uint32_t)m.num[3] & 0xffffff;
-        if (m.verb[4] == '2')
+        if (m.verb[4] == '2') {
             th_text2x(s, m.text, (int)m.num[1], (int)m.num[2], fg);
-        else
+            content_damage(wm, cl->win, (int)m.num[1], (int)m.num[2],
+                           th_text2x_width(m.text) + 4, 24);
+        } else {
             th_text(s, m.text, (int)m.num[1], (int)m.num[2], fg);
-        wm->dirty = 1;
+            content_damage(wm, cl->win, (int)m.num[1], (int)m.num[2],
+                           th_text_width(m.text) + 2, 16);
+        }
     } else if (strcmp(m.verb, "RECT") == 0) {
         struct raster *s = &cl->win->surface;
         uint32_t c;
@@ -915,7 +1025,8 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
         c = parse_color(m.text);
         raster_rect(s, (int)m.num[1], (int)m.num[2],
                     (int)m.num[3], (int)m.num[4], c);
-        wm->dirty = 1;
+        content_damage(wm, cl->win, (int)m.num[1], (int)m.num[2],
+                       (int)m.num[3], (int)m.num[4]);
     } else if (strcmp(m.verb, "PTRON") == 0) {
         cl->want_ptr = 1;
     } else if (strcmp(m.verb, "FTEXT") == 0) {
@@ -943,13 +1054,15 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
             if (tw < bw && align == 2) x += bw - tw;
             font_draw_clip(s, m.text, x, y, px, face, fg, bw);
         }
-        wm->dirty = 1;
+        content_damage(wm, cl->win, x, y,
+                       bw > 0 ? bw : font_width(m.text, px, face), 2 * px);
     } else if (strcmp(m.verb, "BLIT") == 0 || strcmp(m.verb, "BLITA") == 0) {
         /* BLIT win x y w h path: pixels from a file in /tmp, opaque;
          * BLITA: the same with their alpha (a glass window's picture) */
         struct raster *s = &cl->win->surface;
-        int x, y, bw, bh, fd, j, keep_a = m.verb[4] == 'A';
-        uint32_t *row;
+        int x, y, bw, bh, fd, keep_a = m.verb[4] == 'A';
+        int i0, i1, j0, j1, j, rows_read, j_done;
+        size_t rowb, cap, rows_per, need, off;
         if (m.n < 5) { send_line(cl->fd, "ERR BLIT x y w h path\n"); return 0; }
         x = (int)m.num[1]; y = (int)m.num[2]; bw = (int)m.num[3]; bh = (int)m.num[4];
         if (!tmp_pixels_ok(m.text, bw, bh)) {
@@ -957,34 +1070,92 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
             return 0;
         }
         fd = open(m.text, O_RDONLY | O_CLOEXEC);
-        row = fd >= 0 ? malloc((size_t)bw * sizeof(uint32_t)) : NULL;
-        if (!row) {
-            if (fd >= 0) close(fd);
+        if (fd < 0) {
             send_line(cl->fd, "ERR BLIT: cannot read the pixels\n");
             return 0;
         }
-        for (j = 0; j < bh; j++) {
-            int yy = y + j, i0 = x < 0 ? -x : 0, i1 = bw;
-            ssize_t want = (ssize_t)bw * 4;
-            if (pread(fd, row, (size_t)want, (off_t)j * want) != want)
-                break;
-            if (yy < 0 || yy >= s->h)
-                continue;
-            if (x + i1 > s->w) i1 = s->w - x;
-            if (!keep_a) {
-                int i;
-                for (i = i0; i < i1; i++)
-                    row[i] |= 0xff000000u;
-            }
-            if (i1 > i0)
-                memcpy(s->bits + (size_t)yy * (size_t)s->stride + (size_t)(x + i0),
-                       row + i0, (size_t)(i1 - i0) * sizeof(uint32_t));
+        /* clip the destination rectangle once, then read only the rows
+         * that land on the surface, in large sequential chunks */
+        i0 = x < 0 ? -x : 0;
+        i1 = bw;
+        if (x + i1 > s->w) i1 = s->w - x;
+        j0 = y < 0 ? -y : 0;
+        j1 = bh;
+        if (y + j1 > s->h) j1 = s->h - y;
+        if (i1 <= i0 || j1 <= j0) {
+            close(fd);
+            if (strncmp(m.text, "/tmp/.omni-blit-", 16) == 0)
+                unlink(m.text);
+            return 0;
         }
-        free(row);
+        rowb = (size_t)bw * sizeof(uint32_t);
+        if (g_blit_cap < rowb * 8) {
+            size_t want = rowb * 8;
+            uint32_t *nb;
+            if (want < 65536) want = 65536;
+            if (want > 4u << 20) want = 4u << 20;
+            nb = realloc(g_blit_buf, want);
+            if (nb) {
+                g_blit_buf = nb;
+                g_blit_cap = want;
+            }
+        }
+        if (g_blit_cap < rowb) {
+            close(fd);
+            if (strncmp(m.text, "/tmp/.omni-blit-", 16) == 0)
+                unlink(m.text);
+            send_line(cl->fd, "ERR BLIT: cannot read the pixels\n");
+            return 0;
+        }
+        cap = g_blit_cap;
+        rows_per = cap / rowb;
+        if (rows_per < 1) rows_per = 1;
+        j_done = j0;
+        if (lseek(fd, (off_t)j0 * (off_t)rowb, SEEK_SET) < 0) {
+            close(fd);
+            if (strncmp(m.text, "/tmp/.omni-blit-", 16) == 0)
+                unlink(m.text);
+            send_line(cl->fd, "ERR BLIT: cannot read the pixels\n");
+            return 0;
+        }
+        for (j = j0; j < j1; ) {
+            int r, nr = (int)(j1 - j), k;
+            if ((size_t)nr > rows_per) nr = (int)rows_per;
+            need = (size_t)nr * rowb;
+            off = 0;
+            while (off < need) {
+                ssize_t n = read(fd, (char *)g_blit_buf + off, need - off);
+                if (n < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    break;
+                }
+                if (n == 0)
+                    break;
+                off += (size_t)n;
+            }
+            rows_read = (int)(off / rowb);
+            for (r = 0; r < rows_read; r++) {
+                const uint32_t *src = g_blit_buf + (size_t)r * (size_t)bw + i0;
+                uint32_t *dst = s->bits + (size_t)(y + j + r) * (size_t)s->stride
+                              + (size_t)(x + i0);
+                if (keep_a) {
+                    memcpy(dst, src, (size_t)(i1 - i0) * sizeof(uint32_t));
+                } else {
+                    for (k = 0; k < i1 - i0; k++)
+                        dst[k] = src[k] | 0xff000000u;
+                }
+            }
+            j += rows_read;
+            j_done = j;
+            if (rows_read < nr)
+                break;
+        }
         close(fd);
         if (strncmp(m.text, "/tmp/.omni-blit-", 16) == 0)
             unlink(m.text);                     /* one file per BLIT */
-        wm->dirty = 1;
+        if (j_done > j0)
+            content_damage(wm, cl->win, x + i0, y + j0, i1 - i0, j_done - j0);
     } else if (strcmp(m.verb, "GLASS") == 0) {
         /* GLASS win mode: 0 solid, 1 glass, 2 glass with a dark title */
         long mode = m.n >= 2 ? m.num[1] : 1;
@@ -1026,7 +1197,7 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
         struct canvas cv;
         canvas_init(&cv, s, OMNI_COLOR_TEXT, OMNI_COLOR_FACE);
         canvas_text(&cv, m.text, (int)m.num[1], (int)m.num[2]);
-        wm->dirty = 1;
+        content_damage(wm, cl->win, 0, 0, s->w, s->h);
     } else if (strcmp(m.verb, "TEXTC") == 0) {
         /* TEXTC <win> <x> <y> <fg> <bg> <text>: explicit colours, clipped
          * at the window edge (no wrap: a wrap at the bottom would scroll
@@ -1038,7 +1209,7 @@ static int handle_line_inner(struct omni_wm *wm, int ci, const char *line)
                     to_argb((unsigned long)m.num[4]));
         cv.linewrap = 0;
         canvas_text(&cv, m.text, (int)m.num[1], (int)m.num[2]);
-        wm->dirty = 1;
+        content_damage(wm, cl->win, 0, 0, s->w, s->h);
     } else {
         char buf[OMNI_PROTO_MAX_LINE];
         snprintf(buf, sizeof(buf), "ERR unknown verb %s\n", m.verb);

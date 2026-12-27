@@ -13,6 +13,7 @@
  *
  *   omni run FILE [ARGS]        run an app (.omni, .omx) or source (.oms)
  *   omni build SRC.oms [-o OUT] build an app (default: SRC.omni)
+ *   omni pack BIN -o OUT.omni .. wrap a native ELF program as an app
  *   omni check SRC.oms          compile only, report errors
  *   omni info FILE              show the manifest and check the seal
  *   omni install FILE.omni      put the app in your Apps folder (Start)
@@ -299,7 +300,8 @@ static int omx_parse(const unsigned char *b, size_t n, struct manifest *m,
 
 /* an .omni app in memory: checks magic, the chunks and the seal */
 static int omni_parse(const unsigned char *b, size_t n, struct manifest *m,
-                      const unsigned char **code, size_t *ncode, char *why, size_t wn)
+                      const unsigned char **code, size_t *ncode,
+                      const unsigned char **bin, size_t *nbin, char *why, size_t wn)
 {
     const unsigned char *d;
     uint32_t len;
@@ -339,13 +341,24 @@ static int omni_parse(const unsigned char *b, size_t n, struct manifest *m,
     }
     memset(m, 0, sizeof(*m));
     omni_pkg_manifest((const char *)d, len, m);
-    if (omni_pkg_chunk(b, n, "CODE", 0, &d, &len) != 0) {
-        snprintf(why, wn, "it has no program in it");
-        return -1;
+    *code = NULL;
+    *ncode = 0;
+    if (bin)
+        *bin = NULL;
+    if (nbin)
+        *nbin = 0;
+    if (omni_pkg_chunk(b, n, "CODE", 0, &d, &len) == 0) {
+        *code = d;
+        *ncode = len;
+        return 0;
     }
-    *code = d;
-    *ncode = len;
-    return 0;
+    if (bin && omni_pkg_chunk(b, n, "BIN", 0, &d, &len) == 0) {
+        *bin = d;
+        *nbin = len;
+        return 0;
+    }
+    snprintf(why, wn, "it has no program in it");
+    return -1;
 }
 
 /* a file the running app carries (a FILE chunk): its bytes, or NULL */
@@ -1457,10 +1470,16 @@ static int load_program(struct oms_vm *vm, const char *path)
         return -1;
     }
     if (omni_pkg_is(b, n)) {                            /* an .omni app */
-        const unsigned char *code;
-        size_t ncode;
-        if (omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err)) < 0) {
+        const unsigned char *code, *bin;
+        size_t ncode, nbin;
+        if (omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, &bin, &nbin,
+                       err, sizeof(err)) < 0) {
             fail("OmniOS won't run %s: %s.", path, err);
+            free(b);
+            return -1;
+        }
+        if (bin) {                      /* native apps are handled in cmd_run */
+            fail("%s is a native app and can't be read as a script.", path);
             free(b);
             return -1;
         }
@@ -1504,6 +1523,9 @@ static int load_program(struct oms_vm *vm, const char *path)
     return 0;
 }
 
+static int exec_native(const char *path, unsigned char *pkg, const unsigned char *bin,
+                       size_t nbin, int argc, char **argv);
+
 static int cmd_run(const char *path, int argc, char **argv)
 {
     struct oms_io io = { con_write, con_err, con_read, NULL };
@@ -1511,6 +1533,23 @@ static int cmd_run(const char *path, int argc, char **argv)
     if (!defender_ok(path)) {
         fail("OmniOS Defender found a threat in %s and stopped it.", path);
         return 1;
+    }
+    {                                   /* a native app (BIN chunk): run that */
+        size_t n;
+        char *b = slurp(path, &n), err[700];
+        if (b && omni_pkg_is(b, n)) {
+            const unsigned char *code, *bin = NULL;
+            size_t ncode, nbin = 0;
+            if (omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, &bin, &nbin,
+                           err, sizeof(err)) < 0) {
+                fail("OmniOS won't run %s: %s.", path, err);
+                free(b);
+                return 1;
+            }
+            if (bin)
+                return exec_native(path, (unsigned char *)b, bin, nbin, argc, argv);
+        }
+        free(b);
     }
     g_vm = oms_new();
     if (!g_vm)
@@ -1621,11 +1660,15 @@ static int write_file_atomic(const char *path, const void *d, size_t n, mode_t m
 {
     char tmp[PATH_MAX + 16];
     FILE *f;
+    int ok = 0;
     snprintf(tmp, sizeof(tmp), "%s.tmp%d", path, (int)getpid());
     f = fopen(tmp, "wb");
-    if (!f || fwrite(d, 1, n, f) != n || fclose(f) != 0) {
-        if (f)
-            fclose(f);
+    if (f) {
+        ok = fwrite(d, 1, n, f) == n;
+        if (fclose(f) != 0)
+            ok = 0;
+    }
+    if (!ok) {
         unlink(tmp);
         return -1;
     }
@@ -1635,6 +1678,168 @@ static int write_file_atomic(const char *path, const void *d, size_t n, mode_t m
         return -1;
     }
     return 0;
+}
+
+/* a native app (BIN chunk): unpack it to /run/omni-apps and run it */
+static int exec_native(const char *path, unsigned char *pkg, const unsigned char *bin,
+                       size_t nbin, int argc, char **argv)
+{
+    char dir[64] = "/run/omni-apps", dst[160], hex[65], **av;
+    int i;
+
+    sha256_hex(bin, nbin, hex);
+    snprintf(dst, sizeof(dst), "%s/%s.bin", dir, hex);
+    mkdir_p(dir);
+    if (access(dst, X_OK) != 0 && write_file_atomic(dst, bin, nbin, 0755) != 0) {
+        fail("can't unpack %s: %s", path, strerror(errno));
+        free(pkg);
+        return 1;
+    }
+    free(pkg);
+    setenv("OMNI_APP_PATH", path, 1);
+    setenv("OMNI_APP_NAME", g_man.name, 1);
+    av = calloc((size_t)argc + 2, sizeof(char *));
+    if (!av) {
+        fail("can't run %s: out of memory", path);
+        return 1;
+    }
+    av[0] = dst;
+    for (i = 1; i < argc; i++)
+        av[i] = argv[i];
+    av[argc] = NULL;
+    execv(dst, av);
+    fail("can't run %s: %s", path, strerror(errno));
+    return 1;
+}
+
+/* pack BIN -o OUT.omni --name N --icon C --color #rrggbb ...: wrap a native
+ * executable as a sealed .omni app (META, optional ICON, BIN, SEAL) */
+static int cmd_pack(int argc, char **argv)
+{
+    const char *binpath = argc > 2 ? argv[2] : NULL, *out = NULL, *icon_image = NULL;
+    struct manifest m;
+    char mtext[2048];
+    unsigned char ver[4], icon[OMNI_PKG_ICON * OMNI_PKG_ICON * 4];
+    unsigned char *b;
+    size_t n, ol;
+    struct obuf o = { 0 };
+    struct sha256 s;
+    unsigned char digest[32];
+    int i, r = 1;
+
+    if (!binpath) {
+        fprintf(stderr, "omni: use pack BIN -o OUT.omni --name NAME ...\n");
+        return 2;
+    }
+    memset(&m, 0, sizeof(m));
+    for (i = 3; i < argc; i++) {
+        const char *opt = argv[i];
+        const char *val = i + 1 < argc ? argv[i + 1] : NULL;
+        if (!strcmp(opt, "-o")) {
+            if (val) out = val;
+            i++;
+        } else if (!strcmp(opt, "--name")) {
+            if (val) snprintf(m.name, sizeof(m.name), "%s", val);
+            i++;
+        } else if (!strcmp(opt, "--icon")) {
+            if (val) snprintf(m.icon, sizeof(m.icon), "%s", val);
+            i++;
+        } else if (!strcmp(opt, "--icon-image")) {
+            if (val) icon_image = val;
+            i++;
+        } else if (!strcmp(opt, "--color")) {
+            if (val) snprintf(m.color, sizeof(m.color), "%s", val);
+            i++;
+        } else if (!strcmp(opt, "--version")) {
+            if (val) snprintf(m.version, sizeof(m.version), "%s", val);
+            i++;
+        } else if (!strcmp(opt, "--author")) {
+            if (val) snprintf(m.author, sizeof(m.author), "%s", val);
+            i++;
+        } else if (!strcmp(opt, "--description")) {
+            if (val) snprintf(m.description, sizeof(m.description), "%s", val);
+            i++;
+        } else if (!strcmp(opt, "--category")) {
+            if (val) snprintf(m.category, sizeof(m.category), "%s", val);
+            i++;
+        } else if (!strcmp(opt, "--glass")) {
+            if (val) snprintf(m.glass, sizeof(m.glass), "%s", val);
+            i++;
+        } else if (!strcmp(opt, "--permissions")) {
+            if (val) {
+                if (strstr(val, "file")) m.perms |= P_FILES;
+                if (strstr(val, "net")) m.perms |= P_NETWORK;
+                if (strstr(val, "system")) m.perms |= P_SYSTEM;
+            }
+            i++;
+        } else {
+            fprintf(stderr, "omni: unknown pack option %s\n", opt);
+            return 2;
+        }
+    }
+    if (!out) {
+        fprintf(stderr, "omni: pack needs -o OUT.omni\n");
+        return 2;
+    }
+    if (!m.name[0]) {                   /* default: the binary's file name */
+        const char *base = strrchr(binpath, '/');
+        char *dot;
+        snprintf(m.name, sizeof(m.name), "%s", base ? base + 1 : binpath);
+        if ((dot = strrchr(m.name, '.')) && dot != m.name)
+            *dot = '\0';
+    }
+    {
+        const char *base = strrchr(binpath, '/');
+        snprintf(m.source, sizeof(m.source), "%s", base ? base + 1 : binpath);
+    }
+    m.rgb = omni_pkg_color(m.color);
+    m.glyph = m.icon[0] ? m.icon[0] : (m.name[0] ? m.name[0] : '?');
+    b = (unsigned char *)slurp(binpath, &n);
+    if (!b) {
+        fprintf(stderr, "omni: can't open %s: %s\n", binpath, strerror(errno));
+        return 1;
+    }
+    if (n < 64 || b[0] != 0x7f || b[1] != 'E' || b[2] != 'L' || b[3] != 'F') {
+        fprintf(stderr, "omni: %s is not an ELF executable\n", binpath);
+        free(b);
+        return 1;
+    }
+    manifest_text(&m, mtext, sizeof(mtext));
+    ol = strlen(out);
+    if (ol > 4 && !strcmp(out + ol - 4, ".omx"))
+        fprintf(stderr, "omni: note: %s is an .omni app even though its name ends in .omx\n", out);
+
+    ob_put(&o, omni_pkg_magic, OMNI_PKG_MAGIC_LEN);
+    put32(ver, OMNI_PKG_VERSION);
+    ob_put(&o, ver, 4);
+    ob_chunk(&o, "META", mtext, strlen(mtext));
+    if (icon_image) {
+        if (icon_from_picture(icon_image, icon) == 0) {
+            ob_chunk(&o, "ICON", icon, sizeof(icon));
+        } else {
+            fprintf(stderr, "omni: can't read the icon picture %s - using the letter %c\n",
+                    icon_image, m.glyph);
+        }
+    }
+    ob_chunk(&o, "BIN", b, n);
+    free(b);
+    if (o.bad) {
+        fprintf(stderr, "omni: out of memory\n");
+        goto done;
+    }
+    sha_init(&s);
+    sha_update(&s, o.p, o.n);
+    sha_final_bin(&s, digest);
+    ob_chunk(&o, "SEAL", digest, 32);
+    if (o.bad || write_file_atomic(out, o.p, o.n, 0755) != 0) {
+        fprintf(stderr, "omni: can't write %s: %s\n", out, strerror(errno));
+        goto done;
+    }
+    printf("Packed %s (%zu bytes): %s\n", out, o.n, m.name);
+    r = 0;
+done:
+    free(o.p);
+    return r;
 }
 
 /* the older format: magic, version, manifest, bytecode, seal */
@@ -1813,21 +2018,23 @@ static int cmd_check(const char *src)
 
 static int cmd_info(const char *path)
 {
-    size_t n, ncode;
+    size_t n, ncode, nbin = 0;
     char *b = slurp(path, &n), err[300], hex[65];
-    const unsigned char *code;
-    int k, app;
+    const unsigned char *code, *bin = NULL;
+    int k, app, native = 0;
     if (!b) {
         fprintf(stderr, "omni: can't open %s\n", path);
         return 1;
     }
     app = omni_pkg_is(b, n);
-    if ((app ? omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err))
+    if ((app ? omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, &bin, &nbin,
+                          err, sizeof(err))
              : omx_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err))) < 0) {
         printf("%s: %s\n", path, err);
         free(b);
         return 1;
     }
+    native = app && bin != NULL;
     sha256_hex(b, n, hex);
     printf("%s: %s\n  name: %s\n", app ? "OmniOS app" : "OmniOS executable (.omx)", path,
            g_man.name);
@@ -1839,7 +2046,10 @@ static int cmd_info(const char *path)
     if (!g_man.perms) printf(" none");
     for (k = 1; k <= P_SYSTEM; k <<= 1)
         if (g_man.perms & k) printf(" %s", perm_name(k));
-    printf("\n  program: %zu bytes of bytecode\n", ncode);
+    if (native)
+        printf("\n  program: %zu bytes of native code\n", nbin);
+    else
+        printf("\n  program: %zu bytes of bytecode\n", ncode);
     if (app) {
         const unsigned char *d;
         uint32_t len;
@@ -1859,15 +2069,16 @@ static int cmd_info(const char *path)
 /* ---- installed apps: the Apps folder (Start lists what is in it) ------------------- */
 static int cmd_install(const char *path)
 {
-    size_t n, ncode;
+    size_t n, ncode, nbin;
     char *b = slurp(path, &n), err[300], dir[PATH_MAX], dest[PATH_MAX * 2];
     const char *base = strrchr(path, '/');
-    const unsigned char *code;
+    const unsigned char *code, *bin;
     if (!b) {
         fprintf(stderr, "omni: can't open %s: %s\n", path, strerror(errno));
         return 1;
     }
-    if (omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err)) < 0) {
+    if (omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, &bin, &nbin,
+                   err, sizeof(err)) < 0) {
         fprintf(stderr, "omni: won't install %s: %s\n", path, err);
         free(b);
         return 1;
@@ -1983,6 +2194,10 @@ static void usage(void)
         "  omni run FILE [ARGS]        run an app (.omni, .omx) or OmniScript source (.oms)\n"
         "  omni build SRC.oms [-o OUT] [--install]\n"
         "                              build an OmniOS app (SRC.omni), and add it to Start\n"
+        "  omni pack BIN -o OUT.omni --name NAME [--icon C] [--color #rrggbb]\n"
+        "            [--version V] [--author A] [--description D] [--category C]\n"
+        "            [--icon-image FILE.png] [--glass light|dark] [--permissions list]\n"
+        "                              wrap a native program as an OmniOS app\n"
         "  omni check SRC.oms          look for mistakes without running\n"
         "  omni info FILE              what an app is and what it may do\n"
         "  omni install FILE.omni      add an app to Start (your Apps folder)\n"
@@ -2014,6 +2229,8 @@ int main(int argc, char **argv)
         }
         return cmd_build(argv[2], out, install);
     }
+    if (!strcmp(argv[1], "pack") && argc >= 3)
+        return cmd_pack(argc, argv);
     if (!strcmp(argv[1], "check") && argc >= 3)
         return cmd_check(argv[2]);
     if (!strcmp(argv[1], "info") && argc >= 3)

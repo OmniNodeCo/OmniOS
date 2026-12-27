@@ -144,6 +144,7 @@ static struct omni_wm   g_wm;
 static struct raster    g_screen;   /* the frame being composed (RAM)     */
 static struct raster    g_dev;      /* the framebuffer                     */
 static uint32_t        *g_front;    /* what g_dev shows, minus the cursor  */
+static uint32_t        *g_base;     /* the scene before hover/flyout chrome */
 static uint32_t        *g_wall;     /* the wallpaper, rendered once        */
 static uint32_t        *g_rowbuf;   /* one device row of scratch           */
 static uint32_t        *g_barbg;    /* taskbar glass over bare wallpaper   */
@@ -309,6 +310,8 @@ static void menu_reload(void)
     omni_apps_load(g_installed);
     g_menu_n = 0;
     for (i = 0; i < omni_catalog_n && g_menu_n < OMNI_CATALOG_MAX; i++) {
+        if (omni_app_store_pkg(&omni_catalog[i]))
+            continue;               /* installed ones are Apps/<id>.omni */
         if (!g_installed[i] || access(omni_catalog[i].path, X_OK) != 0)
             continue;               /* not installed, or not in this image */
         g_menu_app[g_menu_n++] = &omni_catalog[i];
@@ -537,27 +540,39 @@ static void cursor_move(int nx, int ny)
 /* presenting a composed frame                                        */
 /* ------------------------------------------------------------------ */
 
-/* Copy the frame to the device, writing only the spans (in 16-pixel
- * blocks) that differ from what the device already shows. */
-static void present_scene(void)
+/* Copy the rectangle (rx0,ry0)-(rx1,ry1) of the frame to the device,
+ * writing only the spans (in 16-pixel blocks) that differ from what the
+ * device already shows.  The full-screen case clears g_full_present. */
+static void present_rect(int rx0, int ry0, int rx1, int ry1)
 {
     const int W = g_screen.w, B = 16;
-    int y;
+    int whole, xl, xr, y0, y1, y;
 
-    for (y = 0; y < g_screen.h; y++) {
+    if (rx0 < 0) rx0 = 0;
+    if (ry0 < 0) ry0 = 0;
+    if (rx1 > W) rx1 = W;
+    if (ry1 > g_screen.h) ry1 = g_screen.h;
+    if (rx0 >= rx1 || ry0 >= ry1)
+        return;
+    whole = rx0 == 0 && ry0 == 0 && rx1 == W && ry1 == g_screen.h;
+    xl = (rx0 / B) * B;                 /* align to the block grid */
+    xr = ((rx1 + B - 1) / B) * B;
+    if (xr > W) xr = W;
+    y0 = ry0;
+    y1 = ry1;
+
+    for (y = y0; y < y1; y++) {
         uint32_t *s = g_screen.bits + (size_t)y * (size_t)W;
         uint32_t *f = g_front + (size_t)y * (size_t)W;
-        int x = 0;
+        int x = xl;
 
         if (g_full_present) {
-            memcpy(f, s, (size_t)W * sizeof(uint32_t));
-            device_rect(0, y, W, 1);
+            memcpy(f + xl, s + xl, (size_t)(xr - xl) * sizeof(uint32_t));
+            device_rect(xl, y, xr - xl, 1);
             continue;
         }
-        if (memcmp(s, f, (size_t)W * sizeof(uint32_t)) == 0)
-            continue;
-        while (x < W) {
-            int x0, n = W - x < B ? W - x : B;
+        while (x < xr) {
+            int x0, n = xr - x < B ? xr - x : B;
             if (memcmp(s + x, f + x, (size_t)n * sizeof(uint32_t)) == 0) {
                 x += n;
                 continue;
@@ -565,9 +580,9 @@ static void present_scene(void)
             x0 = x;
             for (;;) {                  /* extend over changed blocks */
                 x += n;
-                if (x >= W)
+                if (x >= xr)
                     break;
-                n = W - x < B ? W - x : B;
+                n = xr - x < B ? xr - x : B;
                 if (memcmp(s + x, f + x, (size_t)n * sizeof(uint32_t)) == 0)
                     break;
             }
@@ -575,7 +590,51 @@ static void present_scene(void)
             device_rect(x0, y, x - x0, 1);
         }
     }
-    g_full_present = 0;
+    if (whole)
+        g_full_present = 0;
+}
+
+static void present_scene(void)
+{
+    present_rect(0, 0, g_screen.w, g_screen.h);
+}
+
+/* restore a rectangle of the composed frame from the base scene, and
+ * record a rectangle of the frame in it (after a direct content patch) */
+static void scene_restore(int x, int y, int w, int h)
+{
+    int yy;
+
+    if (!g_base)
+        return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g_screen.w) w = g_screen.w - x;
+    if (y + h > g_screen.h) h = g_screen.h - y;
+    if (w <= 0 || h <= 0)
+        return;
+    for (yy = y; yy < y + h; yy++)
+        memcpy(g_screen.bits + (size_t)yy * (size_t)g_screen.stride + (size_t)x,
+               g_base + (size_t)yy * (size_t)g_screen.w + (size_t)x,
+               (size_t)w * sizeof(uint32_t));
+}
+
+static void scene_base_copy(int x, int y, int w, int h)
+{
+    int yy;
+
+    if (!g_base)
+        return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g_screen.w) w = g_screen.w - x;
+    if (y + h > g_screen.h) h = g_screen.h - y;
+    if (w <= 0 || h <= 0)
+        return;
+    for (yy = y; yy < y + h; yy++)
+        memcpy(g_base + (size_t)yy * (size_t)g_screen.w + (size_t)x,
+               g_screen.bits + (size_t)yy * (size_t)g_screen.stride + (size_t)x,
+               (size_t)w * sizeof(uint32_t));
 }
 
 /* ------------------------------------------------------------------ */
@@ -592,15 +651,12 @@ static void present_scene(void)
  * a +70 delta became -58). */
 static void omni_shell_warp(int dx, int dy)
 {
-    /* safety clamp: beyond one byte per event cannot come from sane
-     * devices, and it stops a bogus device from teleporting the cursor. */
-    dx = OMNI_WARP_CLAMP(dx, -255, 255);
-    dy = OMNI_WARP_CLAMP(dy, -255, 255);
-
+    /* Deltas may be a whole batch of coalesced events; clamp the final
+     * position to the screen so the cursor can never leave it. */
     if (dx != 0)
-        g_px = OMNI_WARP_CLAMP(g_px + dx, 0, g_screen.w - 1);
+        g_px = OMNI_WARP_CLAMP((long long)g_px + (long long)dx, 0, g_screen.w - 1);
     if (dy != 0)
-        g_py = OMNI_WARP_CLAMP(g_py + dy, 0, g_screen.h - 1);
+        g_py = OMNI_WARP_CLAMP((long long)g_py + (long long)dy, 0, g_screen.h - 1);
 }
 
 /* Absolute position from a tablet-style pointer (VMware vmmouse, USB or
@@ -2168,14 +2224,47 @@ static void draw_desktop_icons(struct raster *r)
         if (i == g_desk_sel) {                  /* selected: translucent blue */
             th_round_rect(r, cx, cy, DESK_W, DESK_H - 6, 6, 0xffffff, 56);
             th_round_rect(r, cx + 1, cy + 1, DESK_W - 2, DESK_H - 8, 5, 0x4f86e6, 96);
-        } else if (g_hover == HV_DESK + i) {
-            th_round_rect(r, cx, cy, DESK_W, DESK_H - 6, 6, 0xffffff, 34);
         }
         th_icon(r, cx + (DESK_W - DESK_ICON) / 2, cy + 8, DESK_ICON, g_desk[i].color,
                 g_desk[i].icon);
         text_mid(r, g_desk[i].label, cx + DESK_W / 2 + 1, cy + 62, 0x000000, DESK_W - 4);
         text_mid(r, g_desk[i].label, cx + DESK_W / 2, cy + 61, 0xffffff, DESK_W - 4);
     }
+}
+
+/* the hover highlight of one desktop icon, over the base scene */
+static void draw_desktop_hover(int i)
+{
+    int cx, cy;
+
+    if (i < 0 || i >= desk_n() || i == g_desk_sel)
+        return;
+    desk_cell(i, &cx, &cy);
+    th_round_rect(&g_screen, cx, cy, DESK_W, DESK_H - 6, 6, 0xffffff, 34);
+    th_icon(&g_screen, cx + (DESK_W - DESK_ICON) / 2, cy + 8, DESK_ICON,
+            g_desk[i].color, g_desk[i].icon);
+    text_mid(&g_screen, g_desk[i].label, cx + DESK_W / 2 + 1, cy + 62, 0x000000, DESK_W - 4);
+    text_mid(&g_screen, g_desk[i].label, cx + DESK_W / 2, cy + 61, 0xffffff, DESK_W - 4);
+}
+
+/* a desktop icon's hover highlight may only be painted directly when no
+ * visible window (with its shadow) comes near its cell */
+static int desk_hover_safe(int i)
+{
+    int cx, cy, k;
+
+    if (i < 0 || i >= desk_n())
+        return 0;
+    desk_cell(i, &cx, &cy);
+    for (k = 0; k < OMNI_WM_MAX_WIN; k++) {
+        const struct omni_win *w = &g_wm.wins[k];
+        if (!w->used || w->minimized)
+            continue;
+        if (cx < w->x + w->w + 40 && cx + DESK_W > w->x - 40 &&
+            cy < w->y + w->h + 40 && cy + DESK_H > w->y - 40)
+            return 0;
+    }
+    return 1;
 }
 
 /* a press on bare desktop: select / open icons, or the desktop menu;
@@ -2291,7 +2380,18 @@ static void pop_do(int i)
     case ACT_SETTINGS:    close_flyouts(); open_settings(NULL); break;
     case ACT_TERMINAL:    close_flyouts(); run_app("/usr/bin/omnios-term", NULL); break;
     case ACT_FILES:       close_flyouts(); run_app("/usr/bin/omnios-files", NULL); break;
-    case ACT_TASKMGR:     close_flyouts(); run_app("/usr/bin/omnios-taskmgr", NULL); break;
+    case ACT_TASKMGR:
+        close_flyouts();
+        if (access("/usr/bin/omnios-taskmgr", X_OK) == 0) {
+            run_app("/usr/bin/omnios-taskmgr", NULL);
+        } else {                        /* the App Store package */
+            char dir[512], pkg[600];
+            omni_pkg_user_dir(dir, sizeof(dir));
+            snprintf(pkg, sizeof(pkg), "%s/taskmgr.omni", dir);
+            if (access(pkg, R_OK) == 0)
+                run_app("/usr/bin/omx", pkg);
+        }
+        break;
     case ACT_DESKTOP:     close_flyouts(); show_desktop(); break;
     case ACT_DESKICONS:
         g_set.desktop_icons = !g_set.desktop_icons;
@@ -2370,6 +2470,264 @@ static void draw_banner(void)
     th_shadow(&g_screen, bx, by, bw, 32, 16, 12, 4, 90);
     th_round_rect(&g_screen, bx, by, bw, 32, 16, 0xfbbf24, 250);
     th_text(&g_screen, msg, bx + 20, by + 12, 0x3b2505);
+}
+
+/* ------------------------------------------------------------------ */
+/* fast paths: hover highlight and window content damage              */
+/* ------------------------------------------------------------------ */
+
+/* the layers drawn over the window scene, in paint order */
+enum { HL_TASKBAR, HL_TOAST, HL_MENU, HL_QS, HL_CAL, HL_POP, HL_BANNER, HL_N };
+
+/* the layer a hover key belongs to: -1 none, -2 full repaint (window
+ * chrome), -3 a desktop icon */
+static int hover_layer(int k)
+{
+    if (k == 0)
+        return -1;
+    if (k == HV_POP || (k >= HV_POP_ITEM && k < HV_POP_ITEM + POP_MAX))
+        return HL_POP;
+    if ((k >= HV_ITEM && k < HV_ITEM + SM_RES_MAX) ||
+        (k >= HV_REC && k < HV_REC + SM_REC_N) ||
+        k == HV_USER || k == HV_SM_POWER || k == HV_SM_SEARCH)
+        return HL_MENU;
+    if ((k >= HV_QS_TILE && k < HV_QS_TILE + QS_TILES) ||
+        k == HV_QS_LOCK || k == HV_QS_GEAR || k == HV_QS_POWER)
+        return HL_QS;
+    if (k == HV_CAL_PREV || k == HV_CAL_NEXT)
+        return HL_CAL;
+    if (k >= HV_TOAST && k <= HV_TOAST_X)
+        return HL_TOAST;
+    if ((k >= HV_TB && k < HV_PANEL) ||
+        k == HV_TRAY_UPD || k == HV_TRAY_NET || k == HV_TRAY_CLOCK)
+        return HL_TASKBAR;
+    if (k == HV_PANEL) {
+        if (g_menu_open)
+            return HL_MENU;
+        if (g_qs_open)
+            return HL_QS;
+        if (g_cal_open)
+            return HL_CAL;
+        return -1;
+    }
+    if (k >= HV_DESK && k < HV_DESK + desk_n())
+        return -3;
+    if (k >= HV_CAPTION || k == HV_SIGN_POWER)
+        return -2;
+    return -1;
+}
+
+/* the on-screen rectangle (with shadow) of a visible layer */
+static int layer_rect(int hl, int *x, int *y, int *w, int *h)
+{
+    if (hl == HL_TASKBAR) {
+        *x = 0;
+        *y = g_screen.h - TASKBAR_H - 50;
+        *w = g_screen.w;
+        *h = TASKBAR_H + 50;
+        return 1;
+    }
+    if (hl == HL_TOAST) {
+        int tx, ty, bx, lx, by;
+        if (!g_toast_on || g_locked)
+            return 0;
+        toast_geom(&tx, &ty, &bx, &lx, &by);
+        *x = tx - 24;
+        *y = ty - 24;
+        *w = TOAST_W + 48;
+        *h = TOAST_H + 56;
+        return 1;
+    }
+    if (hl == HL_MENU) {
+        struct sm_geom g;
+        if (!g_menu_open || g_locked)
+            return 0;
+        g = sm_geom();
+        *x = g.x - 28;
+        *y = g.y - 28;
+        *w = g.w + 56;
+        *h = g.h + 66;
+        return 1;
+    }
+    if (hl == HL_QS) {
+        struct qs_geom g;
+        if (!g_qs_open || g_locked)
+            return 0;
+        g = qs_geom();
+        *x = g.x - 28;
+        *y = g.y - 28;
+        *w = g.w + 56;
+        *h = g.h + 66;
+        return 1;
+    }
+    if (hl == HL_CAL) {
+        struct cal_geom g;
+        if (!g_cal_open || g_locked)
+            return 0;
+        g = cal_geom();
+        *x = g.x - 28;
+        *y = g.y - 28;
+        *w = g.w + 56;
+        *h = g.h + 66;
+        return 1;
+    }
+    if (hl == HL_POP) {
+        if (!g_pop.open)
+            return 0;
+        *x = g_pop.x - 18;
+        *y = g_pop.y - 18;
+        *w = g_pop.w + 36;
+        *h = g_pop.h + 42;
+        return 1;
+    }
+    if (hl == HL_BANNER) {
+        char msg[80];
+        int tw, bw, bx;
+        if (g_locked || !banner_on())
+            return 0;
+        snprintf(msg, sizeof(msg), "No %s found - see omnios-serial.log",
+                 !g_input_ok_ptr ? "mouse" : "keyboard");
+        tw = th_text_width(msg);
+        bw = tw + 40;
+        bx = (g_screen.w - bw) / 2;
+        *x = bx - 12;
+        *y = 6;
+        *w = bw + 24;
+        *h = 56;
+        return 1;
+    }
+    return 0;
+}
+
+static int rect_overlap(int ax, int ay, int aw, int ah,
+                        int bx, int by, int bw, int bh)
+{
+    return ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+}
+
+static void rect_union(int *ux, int *uy, int *uw, int *uh,
+                       int x, int y, int w, int h)
+{
+    int x1, y1;
+    if (w <= 0 || h <= 0)
+        return;
+    if (*uw <= 0 || *uh <= 0) {
+        *ux = x;
+        *uy = y;
+        *uw = w;
+        *uh = h;
+        return;
+    }
+    x1 = *ux + *uw;
+    y1 = *uy + *uh;
+    if (x < *ux) *ux = x;
+    if (y < *uy) *uy = y;
+    if (x + w > x1) x1 = x + w;
+    if (y + h > y1) y1 = y + h;
+    *uw = x1 - *ux;
+    *uh = y1 - *uy;
+}
+
+static void layer_draw(int hl)
+{
+    switch (hl) {
+    case HL_TASKBAR: draw_taskbar(); break;
+    case HL_TOAST:   draw_toast();   break;
+    case HL_MENU:    draw_menu();    break;
+    case HL_QS:      draw_qs();      break;
+    case HL_CAL:     draw_cal();     break;
+    case HL_POP:     draw_pop();     break;
+    case HL_BANNER:  draw_banner();  break;
+    default: break;
+    }
+}
+
+/* Repaint only the parts of the frame affected by the hover moving from
+ * old to new: restore them from the base scene, draw the new desktop
+ * hover (if any) and redraw every layer that overlaps the changed area
+ * (flyout glass depends on the pixels behind it).  Returns 0 when a full
+ * repaint is needed instead. */
+static int hover_fast_path(int old, int new)
+{
+    int old_l, new_l, l, changed;
+    int ux = 0, uy = 0, uw = 0, uh = 0;
+    int redraw[HL_N];
+    int new_desk = -1, rx, ry, rw, rh, k;
+
+    if (g_locked || !g_base)
+        return 0;
+    old_l = hover_layer(old);
+    new_l = hover_layer(new);
+    if (old_l == -2 || new_l == -2)
+        return 0;
+    memset(redraw, 0, sizeof(redraw));
+    if (old_l >= 0 && layer_rect(old_l, &rx, &ry, &rw, &rh)) {
+        rect_union(&ux, &uy, &uw, &uh, rx, ry, rw, rh);
+        redraw[old_l] = 1;
+    }
+    if (new_l >= 0 && layer_rect(new_l, &rx, &ry, &rw, &rh)) {
+        rect_union(&ux, &uy, &uw, &uh, rx, ry, rw, rh);
+        redraw[new_l] = 1;
+    }
+    for (k = 0; k < 2; k++) {
+        int hk = k ? new : old;
+        if (hk >= HV_DESK && hk < HV_DESK + desk_n()) {
+            int i = hk - HV_DESK, cx, cy;
+            if (!desk_hover_safe(i))
+                return 0;
+            desk_cell(i, &cx, &cy);
+            rect_union(&ux, &uy, &uw, &uh, cx, cy, DESK_W, DESK_H - 6);
+            if (k)
+                new_desk = i;
+        }
+    }
+    if (uw <= 0 || uh <= 0)
+        return 1;
+    /* any visible layer touching the damaged area must be redrawn in
+     * full over the restored base, which may pull more layers in */
+    do {
+        changed = 0;
+        for (l = 0; l < HL_N; l++) {
+            if (redraw[l])
+                continue;
+            if (!layer_rect(l, &rx, &ry, &rw, &rh))
+                continue;
+            if (!rect_overlap(ux, uy, uw, uh, rx, ry, rw, rh))
+                continue;
+            rect_union(&ux, &uy, &uw, &uh, rx, ry, rw, rh);
+            redraw[l] = 1;
+            changed = 1;
+        }
+    } while (changed);
+
+    scene_restore(ux, uy, uw, uh);
+    if (new_desk >= 0)
+        draw_desktop_hover(new_desk);
+    for (l = 0; l < HL_N; l++)
+        if (redraw[l])
+            layer_draw(l);
+    present_rect(ux, uy, ux + uw, uy + uh);
+    return 1;
+}
+
+/* Patch a surface-only window update straight from its backing store
+ * when no chrome overlaps it.  Returns 0 when a full repaint is needed. */
+static int content_fast_path(void)
+{
+    int x, y, w, h;
+
+    if (g_locked || !g_base || !g_wm.cdmg)
+        return 0;
+    if (g_menu_open || g_qs_open || g_cal_open || g_pop.open ||
+        g_toast_on || banner_on())
+        return 0;
+    if (g_wm.cdmg_y + g_wm.cdmg_h > g_screen.h - TASKBAR_H - 50)
+        return 0;
+    if (!omni_wm_content_patch(&g_wm, &x, &y, &w, &h))
+        return 0;
+    scene_base_copy(x, y, w, h);
+    present_rect(x, y, x + w, y + h);
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2625,6 +2983,15 @@ static void shell_finish(struct omni_wm *wm)
         draw_pop();
         present_scene();
         return;
+    }
+    /* the scene under the chrome (windows included), for partial repaints */
+    if (g_base)
+        memcpy(g_base, g_screen.bits,
+               (size_t)g_screen.w * (size_t)g_screen.h * sizeof(uint32_t));
+    if (g_hover >= HV_DESK && g_hover < HV_DESK + desk_n()) {
+        int hi = g_hover - HV_DESK;
+        if (hi != g_desk_sel && desk_hover_safe(hi))
+            draw_desktop_hover(hi);
     }
     draw_taskbar();
     draw_toast();
@@ -2974,14 +3341,16 @@ static int shell_display_init(struct raster dev)
 
     g_dev = dev;
     g_front = malloc(n * sizeof(uint32_t));
+    g_base = malloc(n * sizeof(uint32_t));
     g_wall = malloc(n * sizeof(uint32_t));
     g_rowbuf = malloc((size_t)dev.w * sizeof(uint32_t));
-    if (!scene || !g_front || !g_wall || !g_rowbuf) {
+    if (!scene || !g_front || !g_base || !g_wall || !g_rowbuf) {
         free(scene);
         free(g_front);
+        free(g_base);
         free(g_wall);
         free(g_rowbuf);
-        g_front = g_wall = g_rowbuf = NULL;
+        g_front = g_base = g_wall = g_rowbuf = NULL;
         return -1;
     }
     raster_init(&g_screen, scene, dev.w, dev.h, dev.w);
@@ -3010,6 +3379,19 @@ static int shell_display_init(struct raster dev)
     return 0;
 }
 
+/* apply one coalesced run of pointer motions: an absolute position
+ * first (if the run had any), then the summed relative deltas */
+static void motion_apply(int has_abs, int ax, int ay, int dx, int dy, int *moved)
+{
+    if (has_abs)
+        omni_shell_moveto(ax, ay);
+    if (!has_abs || dx != 0 || dy != 0)
+        omni_shell_warp(dx, dy);
+    if (!g_locked)
+        omni_wm_motion(&g_wm, g_px, g_py);      /* drags mark dirty */
+    *moved = 1;
+}
+
 void omni_shell_run(void)
 {
     struct osfb fb;
@@ -3022,6 +3404,8 @@ void omni_shell_run(void)
     int clock_last = -1, clock_sec_last = -1, banner_last = 0;
     time_t settings_checked = 0, net_checked = 0;
     time_t last_rescan = 0, last_activity = time(NULL);
+    long long last_house = 0;
+    int input_since_house = 0;
 
     if (osfb_wait("/dev/fb0", 50, 200) < 0)
         omni_console_puts("desktop: no framebuffer\n");
@@ -3079,27 +3463,99 @@ void omni_shell_run(void)
     }
 
     for (;;) {
-        time_t t = time(NULL);
-        struct tm tmv;
+        long long now = now_ms();
+        int old_hover = g_hover;
         struct omni_input e;
-        int need = 0, moved = 0, ci;
+        int need = 0, moved = 0, ci, hover_ch = 0;
+        int have_e = 0, m_abs = 0, m_ax = 0, m_ay = 0, m_dx = 0, m_dy = 0;
 
-        /* a pointer or keyboard may appear only after the boot-time
-         * scan (late USB enumeration, hypervisor quirks): keep
-         * rescanning every 2 s until both sources exist, then stop. */
-        if ((devs.ev_has_rel == 0 && devs.ev_has_abs == 0 && devs.mice_fd < 0) ||
-            (devs.ev_has_kbd == 0 && devs.tty_fd < 0)) {
-            if (t - last_rescan >= 2) {
-                last_rescan = t;
-                omni_devs_rescan(&devs);
-                omni_devs_fill(&devs, &pfds[1]);
-                nfds_dev = omni_devs_nfds(&devs);
-                nfds = 1 + nfds_dev;
-                g_input_ok_ptr = (devs.ev_has_rel || devs.ev_has_abs ||
-                                  devs.mice_fd >= 0) ? 1 : 0;
-                g_input_ok_kbd = (devs.ev_has_kbd || devs.tty_fd >= 0) ? 1 : 0;
-                if (g_input_ok_ptr && g_input_ok_kbd)
-                    omni_devs_log(&devs);      /* late device: say so */
+        /* housekeeping once every ~200 ms, not on every wakeup: a moving
+         * mouse wakes the loop hundreds of times a second, and rescanning
+         * devices, stat()ing files and calling time() each time was the
+         * main cause of desktop lag */
+        if (last_house == 0 || now - last_house >= 200) {
+            time_t ht = time(NULL);
+            struct tm tmv;
+            last_house = now;
+
+            /* a pointer or keyboard may appear only after the boot-time
+             * scan (late USB enumeration, hypervisor quirks): keep
+             * rescanning every 2 s until both sources exist, then stop. */
+            if ((devs.ev_has_rel == 0 && devs.ev_has_abs == 0 && devs.mice_fd < 0) ||
+                (devs.ev_has_kbd == 0 && devs.tty_fd < 0)) {
+                if (ht - last_rescan >= 2) {
+                    last_rescan = ht;
+                    omni_devs_rescan(&devs);
+                    omni_devs_fill(&devs, &pfds[1]);
+                    nfds_dev = omni_devs_nfds(&devs);
+                    nfds = 1 + nfds_dev;
+                    g_input_ok_ptr = (devs.ev_has_rel || devs.ev_has_abs ||
+                                      devs.mice_fd >= 0) ? 1 : 0;
+                    g_input_ok_kbd = (devs.ev_has_kbd || devs.tty_fd >= 0) ? 1 : 0;
+                    if (g_input_ok_ptr && g_input_ok_kbd)
+                        omni_devs_log(&devs);  /* late device: say so */
+                }
+            }
+
+            /* reap apps whose windows were closed, so they do not linger
+             * as zombies until the next launch */
+            while (waitpid(-1, NULL, WNOHANG) > 0)
+                ;
+
+            if (ht != settings_checked) {       /* Settings app saved? */
+                settings_checked = ht;
+                if (shell_apply_settings(0))
+                    need = 1;
+                if (shell_poll_update())        /* OmniOS Update news? */
+                    need = 1;
+            }
+            /* lock the desktop after a while without input, if asked to */
+            if (!g_set.idle_lock || g_locked) {
+                last_activity = ht;
+            } else {
+                if (input_since_house)
+                    last_activity = ht;
+                if (ht - last_activity >= OMNI_IDLE_LOCK_SECS) {
+                    shell_lock();
+                    last_activity = ht;
+                    need = 1;
+                }
+            }
+            input_since_house = 0;
+            if (ht - net_checked >= 2) {        /* network status */
+                struct omni_netinfo n;
+                net_checked = ht;
+                omni_net_read(&n);
+                if (n.state != g_net.state || strcmp(n.ip, g_net.ip) != 0)
+                    need = 1;
+                g_net = n;
+            }
+            if (!g_set.notifications) {         /* banners turned off */
+                if (g_toast_on || g_toast_pending) {
+                    g_toast_on = g_toast_pending = 0;
+                    need = 1;
+                }
+            } else if (g_toast_pending && !g_locked && !g_qs_open && !g_cal_open) {
+                g_toast_pending = 0;
+                g_toast_on = 1;
+                g_toast_t = ht;
+                need = 1;
+            }
+            if (g_toast_on && ht - g_toast_t >= TOAST_SECS &&
+                !(g_hover >= HV_TOAST && g_hover <= HV_TOAST_X)) {
+                g_toast_on = 0;
+                need = 1;
+            }
+            localtime_r(&ht, &tmv);
+            if (tmv.tm_min != clock_last ||
+                (g_set.clock_seconds && tmv.tm_sec != clock_sec_last)) {
+                clock_last = tmv.tm_min;
+                clock_sec_last = tmv.tm_sec;
+                need = 1;
+            }
+            if (banner_on() != banner_last) {
+                banner_last = banner_on();
+                need = 1;
             }
         }
 
@@ -3134,11 +3590,6 @@ void omni_shell_run(void)
                 omni_wm_handle_client(&g_wm, ci);
         }
 
-        /* reap apps whose windows were closed, so they do not linger as
-         * zombies until the next launch */
-        while (waitpid(-1, NULL, WNOHANG) > 0)
-            ;
-
         /* input devices */
         {
             int idx;
@@ -3148,17 +3599,31 @@ void omni_shell_run(void)
             }
         }
 
+        /* coalesce runs of pointer motion into one move before handling
+         * any button/key event (or the end of the queue) */
         while (omni_input_next(&e) == 0) {
-            last_activity = t;                       /* any input counts     */
+            input_since_house = 1;                   /* any input counts     */
             if (e.type == 2 || e.type == 4) {        /* pointer motion */
-                if (e.type == 2)
-                    omni_shell_warp(e.dx, e.dy);
-                else
-                    omni_shell_moveto(e.dx, e.dy);
-                if (!g_locked)
-                    omni_wm_motion(&g_wm, g_px, g_py);  /* drags mark dirty */
-                moved = 1;
-            } else if (e.type == 3 && e.key >= 4 && e.key <= 7) {
+                if (!have_e) {
+                    m_abs = 0;
+                    m_ax = m_ay = m_dx = m_dy = 0;
+                }
+                have_e = 1;
+                if (e.type == 4) {
+                    m_abs = 1;
+                    m_ax = e.dx;
+                    m_ay = e.dy;
+                } else {
+                    m_dx += e.dx;
+                    m_dy += e.dy;
+                }
+                continue;
+            }
+            if (have_e) {
+                motion_apply(m_abs, m_ax, m_ay, m_dx, m_dy, &moved);
+                have_e = 0;
+            }
+            if (e.type == 3 && e.key >= 4 && e.key <= 7) {
                 /* the wheel scrolls Start's apps, or the window under
                  * the pointer */
                 if (!e.pressed || g_locked) {
@@ -3190,64 +3655,26 @@ void omni_shell_run(void)
                     omni_wm_key(&g_wm, e.key, e.pressed, e.text);
             }
         }
+        if (have_e)
+            motion_apply(m_abs, m_ax, m_ay, m_dx, m_dy, &moved);
 
         if (update_hover())
-            need = 1;
-        if (t != settings_checked) {             /* Settings app saved? */
-            settings_checked = t;
-            if (shell_apply_settings(0))
-                need = 1;
-            if (shell_poll_update())            /* OmniOS Update news? */
-                need = 1;
-        }
-        /* lock the desktop after a while without input, if asked to */
-        if (!g_set.idle_lock || g_locked) {
-            last_activity = t;
-        } else if (t - last_activity >= OMNI_IDLE_LOCK_SECS) {
-            shell_lock();
-            last_activity = t;
-            need = 1;
-        }
-        if (t - net_checked >= 2) {             /* network status */
-            struct omni_netinfo n;
-            net_checked = t;
-            omni_net_read(&n);
-            if (n.state != g_net.state || strcmp(n.ip, g_net.ip) != 0)
-                need = 1;
-            g_net = n;
-        }
-        if (!g_set.notifications) {             /* banners turned off */
-            if (g_toast_on || g_toast_pending) {
-                g_toast_on = g_toast_pending = 0;
-                need = 1;
-            }
-        } else if (g_toast_pending && !g_locked && !g_qs_open && !g_cal_open) {
-            g_toast_pending = 0;
-            g_toast_on = 1;
-            g_toast_t = t;
-            need = 1;
-        }
-        if (g_toast_on && t - g_toast_t >= TOAST_SECS &&
-            !(g_hover >= HV_TOAST && g_hover <= HV_TOAST_X)) {
-            g_toast_on = 0;
-            need = 1;
-        }
-        localtime_r(&t, &tmv);
-        if (tmv.tm_min != clock_last ||
-            (g_set.clock_seconds && tmv.tm_sec != clock_sec_last)) {
-            clock_last = tmv.tm_min;
-            clock_sec_last = tmv.tm_sec;
-            need = 1;
-        }
-        if (banner_on() != banner_last) {
-            banner_last = banner_on();
-            need = 1;
-        }
+            hover_ch = 1;
 
-        /* recompose only when something visible changed; plain mouse
-         * motion just moves the cursor sprite */
-        if (need || g_wm.dirty)
+        /* recompose only when something visible changed; a hover change
+         * or a surface-only window update is patched in place; plain
+         * mouse motion just moves the cursor sprite */
+        if (need || g_wm.dirty) {
             omni_wm_paint(&g_wm);
+        } else {
+            int full = 0;
+            if (hover_ch && !hover_fast_path(old_hover, g_hover))
+                full = 1;
+            if (!full && g_wm.cdmg && !content_fast_path())
+                full = 1;
+            if (full)
+                omni_wm_paint(&g_wm);
+        }
         if (moved)
             cursor_move(g_px, g_py);
     }

@@ -31,7 +31,12 @@
  * settings, the installed apps, the password and the update history, so the
  * new version starts where the old one left off.
  *
- * OmniOS runs from RAM: an installed update lasts until the computer is
+ * On an installed system the new kernel is written to the boot partition
+ * (EFI/OmniOS/bzImage and EFI/BOOT/BOOTX64.EFI, keeping the old one as
+ * bzImage.prev) and the version in install.conf is updated: a plain reboot
+ * starts the new version and it stays installed.
+ *
+ * Booted from the live ISO (RAM only) an update lasts until the computer is
  * switched off. After a cold start from the old ISO, OmniOS Update fetches
  * it again (or use the new ISO from the release page).
  *
@@ -47,6 +52,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -483,7 +489,7 @@ static void cpio_file(FILE *out, const char *path)
     char *buf;
     FILE *f;
     if (path[0] != '/' || stat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size > (1 << 20))
+        st.st_size > (32 << 20))
         return;
     buf = malloc((size_t)st.st_size + 1);
     f = fopen(path, "rb");
@@ -510,15 +516,38 @@ static void cpio_dirs(FILE *out, const char *path)
     }
 }
 
-/* settings, installed apps, password, update status + history */
+/* the .omni apps installed in dir (the user's Apps folder) */
+static void carry_omni_dir(FILE *out, const char *dir)
+{
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    if (!d)
+        return;
+    while ((de = readdir(d)) != NULL) {
+        char p[1024];
+        size_t l = strlen(de->d_name);
+        if (l < 6 || strcmp(de->d_name + l - 5, ".omni") != 0)
+            continue;
+        snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+        cpio_dirs(out, p);
+        cpio_file(out, p);
+    }
+    closedir(d);
+}
+
+/* settings, installed apps (catalog state + .omni files), password,
+ * update status + history */
 static int build_carry(const char *cpio)
 {
     const char *files[6];
-    char st[512], hist[512];
+    char st[512], hist[512], apps[600];
+    const char *home = getenv("HOME");
     FILE *out = fopen(cpio, "wb");
     int i;
     if (!out)
         return -1;
+    if (!home || !*home || !strcmp(home, "/"))
+        home = "/root";
     dir_path(st, sizeof(st), "status");
     dir_path(hist, sizeof(hist), "history");
     files[0] = omni_settings_path();
@@ -533,8 +562,197 @@ static int build_carry(const char *cpio)
             cpio_file(out, files[i]);
         }
     }
+    snprintf(apps, sizeof(apps), "%s/Apps", home);
+    carry_omni_dir(out, apps);
+    if (strcmp(apps, "/root/Apps") != 0)
+        carry_omni_dir(out, "/root/Apps");
     cpio_entry(out, "TRAILER!!!", 0, NULL, 0);
     return fclose(out) == 0 ? 0 : -1;
+}
+
+/* ---- installed systems: the kernel lives on the boot partition ---- */
+
+static int mkdir_p(const char *dir)
+{
+    char tmp[1024], *p;
+    if (strlen(dir) >= sizeof(tmp))
+        return -1;
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    for (p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    return mkdir(tmp, 0755) == 0 || errno == EEXIST ? 0 : -1;
+}
+
+/* where init mounts the EFI System Partition (OMNI_ESP_DIR for tests) */
+static const char *esp_dir(void)
+{
+    const char *e = getenv("OMNI_ESP_DIR");
+    return (e && *e) ? e : "/run/omnios/esp";
+}
+
+/* 1 on an installed system: the ESP is mounted (or OMNI_ESP_DIR is set) */
+static int installed_mode(void)
+{
+    char p[600];
+    const char *e = getenv("OMNI_ESP_DIR");
+    if (e && *e)
+        return 1;
+    snprintf(p, sizeof(p), "%s/EFI", esp_dir());
+    return access(p, F_OK) == 0;
+}
+
+/* copy src over dst through a temporary file; 0 ok, -1 error */
+static int copy_file_atomic(const char *src, const char *dst, mode_t mode)
+{
+    char tmp[1200];
+    unsigned char buf[65536];
+    int in, out, ok = 0;
+    ssize_t r;
+
+    in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0)
+        return -1;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+    out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    while ((r = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = write(out, buf + off, (size_t)(r - off));
+            if (w <= 0)
+                goto done;
+            off += w;
+        }
+    }
+    if (r < 0)
+        goto done;
+    fchmod(out, mode);
+    if (fsync(out) != 0)
+        goto done;
+    if (close(out) != 0) {
+        out = -1;
+        goto done;
+    }
+    out = -1;
+    if (rename(tmp, dst) == 0) {
+        ok = 1;
+    } else if ((errno == EEXIST || errno == EPERM || errno == EACCES) &&
+               unlink(dst) == 0 && rename(tmp, dst) == 0) {
+        ok = 1;                     /* FAT file systems replace less readily */
+    }
+done:
+    if (out >= 0)
+        close(out);
+    close(in);
+    if (!ok)
+        unlink(tmp);
+    return ok ? 0 : -1;
+}
+
+/* set version= in install.conf (OMNI_INSTALL_CONF for tests) */
+static int update_install_conf(const char *version, char *msg, size_t n)
+{
+    const char *p = getenv("OMNI_INSTALL_CONF");
+    char path[600], tmp[640], line[512];
+    FILE *f, *o;
+    int replaced = 0;
+
+    if (!(p && *p))
+        p = "/var/lib/omnios/install.conf";
+    snprintf(path, sizeof(path), "%s", p);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    f = fopen(path, "r");
+    o = fopen(tmp, "w");
+    if (!o) {
+        if (f)
+            fclose(f);
+        snprintf(msg, n, "The update couldn't update the installation record (%s).",
+                 strerror(errno));
+        return -1;
+    }
+    if (f) {
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "version=", 8) == 0) {
+                fprintf(o, "version=%s\n", version);
+                replaced = 1;
+            } else {
+                fputs(line, o);
+            }
+        }
+        fclose(f);
+    }
+    if (!replaced)
+        fprintf(o, "version=%s\n", version);
+    if (fflush(o) != 0 || fsync(fileno(o)) != 0 || fclose(o) != 0) {
+        unlink(tmp);
+        snprintf(msg, n, "The update couldn't update the installation record (%s).",
+                 strerror(errno));
+        return -1;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        snprintf(msg, n, "The update couldn't update the installation record (%s).",
+                 strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* installed system: write the new kernel to the ESP; the next plain reboot
+ * boots it (UEFI runs EFI/BOOT/BOOTX64.EFI, the EFI stub kernel itself) */
+static int stage_installed(const char *kernel, char *msg, size_t n)
+{
+    const char *esp = esp_dir();
+    char dir[700], cur[800], prev[800], boot[800];
+
+    snprintf(dir, sizeof(dir), "%s/EFI", esp);
+    if (mkdir_p(dir) != 0)
+        goto ioerr;
+    snprintf(dir, sizeof(dir), "%s/EFI/OmniOS", esp);
+    if (mkdir_p(dir) != 0)
+        goto ioerr;
+    snprintf(cur, sizeof(cur), "%s/bzImage", dir);
+    snprintf(prev, sizeof(prev), "%s/bzImage.prev", dir);
+    snprintf(dir, sizeof(dir), "%s/EFI/BOOT", esp);
+    if (mkdir_p(dir) != 0)
+        goto ioerr;
+    snprintf(boot, sizeof(boot), "%s/BOOTX64.EFI", dir);
+
+    /* keep the kernel that is running now, in case the new one doesn't start */
+    if (access(cur, R_OK) == 0)
+        (void)copy_file_atomic(cur, prev, 0644);
+    if (copy_file_atomic(kernel, cur, 0644) != 0)
+        goto ioerr;
+    if (copy_file_atomic(kernel, boot, 0644) != 0) {
+        int e = errno;
+        if (access(prev, R_OK) == 0)        /* put the old kernel back */
+            (void)copy_file_atomic(prev, cur, 0644);
+        errno = e;
+        goto ioerr;
+    }
+    {
+        int fd = open(esp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) {
+            fsync(fd);
+            close(fd);
+        }
+    }
+    if (update_install_conf(g_st.latest, msg, n) != 0)
+        return -1;
+    sync();
+    return 0;
+ioerr:
+    snprintf(msg, n, "The update couldn't be saved to the boot partition (%s).",
+             strerror(errno));
+    return -1;
 }
 
 /* load the kernel for the next restart; 0 ok, else msg */
@@ -545,6 +763,8 @@ static int stage(const char *kernel, char *msg, size_t n)
     long r;
     const char *c;
 
+    if (installed_mode())
+        return stage_installed(kernel, msg, n);
     if (getenv("OMNI_UPDATE_NO_KEXEC"))
         return 0;
     fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
@@ -658,7 +878,14 @@ static int download_and_stage(const struct manifest *m)
         omni_update_log("OmniOS %s: couldn't be prepared", m->version);
         return -1;
     }
-    remember_staged(final);
+    if (installed_mode()) {
+        char sp[512];
+        unlink(final);                  /* on the boot partition now */
+        dir_path(sp, sizeof(sp), "staged");
+        unlink(sp);
+    } else {
+        remember_staged(final);
+    }
     set_state(UPD_READY, 100, "Restart to finish installing OmniOS %s.", m->version);
     omni_update_log("OmniOS %s downloaded", m->version);
     return 0;
@@ -721,6 +948,8 @@ static int refresh_for_restart(void)
 {
     char p[512], kernel[512] = "", msg[200];
     FILE *f;
+    if (installed_mode())
+        return 1;                       /* a plain reboot boots the new kernel */
     dir_path(p, sizeof(p), "staged");
     f = fopen(p, "r");
     if (!f)

@@ -57,7 +57,7 @@
 
 static struct omni_client_conn g_c;
 static int W, H;
-static uint32_t *g_fb;
+static uint32_t *g_fb, *g_prev;
 static struct raster g_r;
 
 /* the text */
@@ -80,6 +80,7 @@ static char g_files[200][512];
 static int g_nfiles, g_dsel;
 static char g_name[128];
 static int g_hover = -1, g_redraw = 1;
+static int g_use_font;                 /* TrueType text is available        */
 
 /* ---- text buffer ------------------------------------------------------------------ */
 static void set_line(int i, const char *s, size_t n)
@@ -546,25 +547,108 @@ static void fillr(int x, int y, int w, int h, uint32_t c)
     raster_fill(&g_r, x, y, w, h, 0xff000000u | c);
 }
 
-static void mono(const char *s, int n, int x, int y, uint32_t c, int clip_x)
+/* 8x8 bitmap text: UTF-8 aware, tabs expand to 4-column stops (x0 is the
+ * pixel x of column 0) and glyphs are clipped at clip_x per pixel.  The 8
+ * rows are centred vertically in the 18px line. */
+static void mono(const char *s, int n, int x, int y, uint32_t c, int clip_x, int x0)
 {
-    int i;
-    for (i = 0; i < n && s[i]; i++, x += CW) {
+    const char *p = s, *end = n >= 0 ? s + n : NULL;
+    int top = y + (LINE_H - 8) / 2;
+    uint32_t col = 0xff000000u | c;
+    while (*p && (!end || p < end)) {
+        const char *q = p;
+        uint32_t cp = omni_utf8_next(&q);
         const unsigned char *g;
         int gx, gy;
-        unsigned char ch = (unsigned char)s[i];
-        if (x + CW > clip_x)
+        if (cp == 0)
             break;
-        if (ch == ' ')
+        if (cp == '\t') {
+            int cl = (x - x0 + CW / 2) / CW;
+            x = x0 + ((cl + 4) & ~3) * CW;
+            p = q;
             continue;
-        g = omni_glyph8(ch < 128 ? ch : '?');
-        for (gy = 0; gy < 16; gy++) {
-            unsigned bits = g[gy / 2];
-            for (gx = 0; gx < 8; gx++)
-                if ((bits >> gx) & 1)
-                    raster_px(&g_r, x + gx, y + gy, 0xff000000u | c);
         }
+        if (x >= clip_x)
+            break;
+        if (cp != ' ') {
+            g = omni_glyph8(cp < 128 ? cp : '?');
+            for (gy = 0; gy < 8; gy++) {
+                int yy = top + gy;
+                unsigned bits = g[gy];
+                uint32_t *row;
+                if (!bits || yy < 0 || yy >= g_r.h)
+                    continue;
+                row = g_r.bits + (size_t)yy * (size_t)g_r.stride;
+                for (gx = 0; gx < 8; gx++) {
+                    int xx = x + gx;
+                    if (xx >= clip_x)
+                        break;
+                    if (xx >= 0 && xx < g_r.w && ((bits >> gx) & 1))
+                        row[xx] = col;
+                }
+            }
+        }
+        x += CW;
+        p = q;
     }
+}
+
+/* TrueType text when the fonts are installed, 8x8 bitmap text otherwise */
+static void text_draw(const char *s, int x, int y, int px, int face, uint32_t c)
+{
+    if (g_use_font)
+        font_draw(&g_r, s, x, y, px, face, c);
+    else
+        mono(s, (int)strlen(s), x, y, c, W, x);
+}
+
+static void text_draw_clip(const char *s, int x, int y, int px, int face, uint32_t c, int max_w)
+{
+    if (g_use_font)
+        font_draw_clip(&g_r, s, x, y, px, face, c, max_w);
+    else
+        mono(s, (int)strlen(s), x, y, c, x + max_w, x);
+}
+
+static int text_width(const char *s, int px)
+{
+    if (g_use_font)
+        return font_width(s, px, FONT_REGULAR);
+    return (int)strlen(s) * CW;
+}
+
+/* display column of a byte offset: tabs stop every 4 columns, every UTF-8
+ * character takes one column */
+static int col_of_byte(const char *s, int byte)
+{
+    const char *p = s, *end = s + byte;
+    int col = 0;
+    while (*p && p < end) {
+        const char *q = p;
+        uint32_t cp = omni_utf8_next(&q);
+        col = cp == '\t' ? (col + 4) & ~3 : col + 1;
+        p = q;
+    }
+    return col;
+}
+
+/* byte offset of the character at a display column (clamped to the line) */
+static int byte_of_col(const char *s, int col)
+{
+    const char *p = s;
+    int c = 0;
+    if (col <= 0)
+        return 0;
+    while (*p) {
+        const char *q = p;
+        uint32_t cp = omni_utf8_next(&q);
+        int w = cp == '\t' ? 4 - (c & 3) : 1;
+        if (c + w > col)
+            return (int)(p - s);
+        c += w;
+        p = q;
+    }
+    return (int)(p - s);
 }
 
 static int is_kw(const char *s, int n)
@@ -586,7 +670,7 @@ static void draw_code_line(const char *s, int x, int y, int clip)
         int j = i;
         uint32_t c = C_INK;
         if (s[i] == '#' || (s[i] == '/' && s[i + 1] == '/')) {
-            mono(s + i, n - i, x + i * CW, y, C_COM, clip);
+            mono(s + i, n - i, x + col_of_byte(s, i) * CW, y, C_COM, clip, x);
             return;
         }
         if (s[i] == '"' || s[i] == '\'') {
@@ -606,7 +690,7 @@ static void draw_code_line(const char *s, int x, int y, int clip)
         } else {
             j = i + 1;
         }
-        mono(s + i, j - i, x + i * CW, y, c, clip);
+        mono(s + i, j - i, x + col_of_byte(s, i) * CW, y, c, clip, x);
         i = j;
     }
 }
@@ -643,14 +727,14 @@ static void draw(void)
                 fillr(x + 12 + k, 23 - half, 1, 2 * half + 1, 0xffffff);
             }
         }
-        font_draw(&g_r, g_btn[i], x + (i == 3 ? 26 : (w - font_width(g_btn[i], 13, FONT_REGULAR)) / 2), 15, 13,
+        text_draw(g_btn[i], x + (i == 3 ? 26 : (w - text_width(g_btn[i], 13)) / 2), 15, 13,
                   prim ? FONT_BOLD : FONT_REGULAR, prim ? 0xffffff : dis ? 0xa0a8b0 : C_INK);
     }
     {
         const char *b = strrchr(g_path, '/');
         snprintf(s, sizeof(s), "%s%s", g_path[0] ? (b ? b + 1 : g_path) : "Untitled", g_dirty_doc ? "  \xe2\x80\xa2" : "");
-        font_draw_clip(&g_r, s, btn_x(5, &w) + 120, 14, 14, FONT_BOLD, C_INK, W - (btn_x(5, &w) + 120) - 120);
-        font_draw(&g_r, "OmniScript", W - 92, 15, 13, FONT_REGULAR, C_DIM);
+        text_draw_clip(s, btn_x(5, &w) + 120, 14, 14, FONT_BOLD, C_INK, W - (btn_x(5, &w) + 120) - 120);
+        text_draw("OmniScript", W - 92, 15, 13, FONT_REGULAR, C_DIM);
     }
     /* editor */
     fillr(0, BAR_H, W, H - BAR_H - OUT_H, C_BG);
@@ -663,21 +747,24 @@ static void draw(void)
             fillr(GUTTER, y - 1, W - GUTTER, LINE_H, 0xffebe9);
         else if (i == g_cy && !g_focus_out)
             fillr(GUTTER, y - 1, W - GUTTER, LINE_H, 0xf3f6fb);
-        mono(s, (int)strlen(s), GUTTER - 10 - (int)strlen(s) * CW, y, i == g_cy ? C_INK : 0x9aa4ae, GUTTER);
+        mono(s, (int)strlen(s), GUTTER - 10 - (int)strlen(s) * CW, y, i == g_cy ? C_INK : 0x9aa4ae,
+             GUTTER, GUTTER - 10 - (int)strlen(s) * CW);
         draw_code_line(g_line[i], GUTTER + 10, y, W - 6);
     }
     if (!g_focus_out && !g_dialog) {               /* caret */
-        int cx = g_cx > (int)strlen(g_line[g_cy]) ? (int)strlen(g_line[g_cy]) : g_cx;
-        fillr(GUTTER + 10 + cx * CW, BAR_H + 6 + (g_cy - g_top) * LINE_H - 1, 2, LINE_H, C_ACC);
+        int len = (int)strlen(g_line[g_cy]);
+        int cx = g_cx > len ? len : g_cx;
+        fillr(GUTTER + 10 + col_of_byte(g_line[g_cy], cx) * CW,
+              BAR_H + 6 + (g_cy - g_top) * LINE_H - 1, 2, LINE_H, C_ACC);
     }
     /* output */
     y = H - OUT_H;
     fillr(0, y, W, OUT_H, 0x0d1117);
     fillr(0, y, W, 26, 0x161b22);
-    font_draw(&g_r, g_child > 0 ? "Output  (running: type here for input)" : "Output", 12, y + 5, 13,
+    text_draw(g_child > 0 ? "Output  (running: type here for input)" : "Output", 12, y + 5, 13,
               FONT_BOLD, 0xc9d1d9);
     snprintf(s, sizeof(s), "Ln %d, Col %d", g_cy + 1, g_cx + 1);
-    font_draw(&g_r, s, W - 12 - font_width(s, 12, FONT_REGULAR), y + 6, 12, FONT_REGULAR, 0x8b949e);
+    text_draw(s, W - 12 - text_width(s, 12), y + 6, 12, FONT_REGULAR, 0x8b949e);
     {
         int orows = (OUT_H - 34) / LINE_H, first = g_nout + 1 > orows ? g_nout + 1 - orows : 0, k;
         for (k = first, i = 0; k <= g_nout; k++, i++) {
@@ -693,7 +780,7 @@ static void draw(void)
                          g_child > 0 && g_focus_out ? "_" : "");
                 t = tmp;
             }
-            mono(t, (int)strlen(t), 12, y + 32 + i * LINE_H, c, W - 6);
+            mono(t, (int)strlen(t), 12, y + 32 + i * LINE_H, c, W - 6, 12);
         }
     }
     /* dialogs */
@@ -703,28 +790,55 @@ static void draw(void)
         th_round_rect(&g_r, dx, dy, dw, dh, 10, 0xffffff, 255);
         if (g_dialog == 1) {
             int k, rowsd = (dh - 100) / 26;
-            font_draw(&g_r, "Open a program", dx + 20, dy + 16, 17, FONT_BOLD, C_INK);
+            text_draw("Open a program", dx + 20, dy + 16, 17, FONT_BOLD, C_INK);
             if (g_nfiles == 0)
-                font_draw(&g_r, "No programs in Documents yet.", dx + 20, dy + 56, 13, FONT_REGULAR, C_DIM);
+                text_draw("No programs in Documents yet.", dx + 20, dy + 56, 13, FONT_REGULAR, C_DIM);
             for (k = 0; k < g_nfiles && k < rowsd; k++) {
                 int ry = dy + 52 + k * 26;
                 const char *n = g_files[k], *home_rel = strncmp(n, g_home, strlen(g_home)) == 0 ? n + strlen(g_home) + 1 : n;
                 if (k == g_dsel)
                     th_round_rect(&g_r, dx + 12, ry - 3, dw - 24, 24, 4, 0xdbeafe, 255);
-                font_draw_clip(&g_r, home_rel, dx + 22, ry, 13, FONT_REGULAR, C_INK, dw - 44);
+                text_draw_clip(home_rel, dx + 22, ry, 13, FONT_REGULAR, C_INK, dw - 44);
             }
-            font_draw(&g_r, "Enter: open   Esc: cancel   or click a file", dx + 20, dy + dh - 30, 12, FONT_REGULAR, C_DIM);
+            text_draw("Enter: open   Esc: cancel   or click a file", dx + 20, dy + dh - 30, 12, FONT_REGULAR, C_DIM);
         } else {
-            font_draw(&g_r, "Save as", dx + 20, dy + 16, 17, FONT_BOLD, C_INK);
-            font_draw(&g_r, "Name (saved in Documents as name.oms):", dx + 20, dy + 52, 13, FONT_REGULAR, C_DIM);
+            text_draw("Save as", dx + 20, dy + 16, 17, FONT_BOLD, C_INK);
+            text_draw("Name (saved in Documents as name.oms):", dx + 20, dy + 52, 13, FONT_REGULAR, C_DIM);
             th_round_rect(&g_r, dx + 20, dy + 76, dw - 40, 34, 6, C_ACC, 255);
             th_round_rect(&g_r, dx + 22, dy + 78, dw - 44, 30, 5, 0xffffff, 255);
-            font_draw(&g_r, g_name, dx + 32, dy + 84, 14, FONT_REGULAR, C_INK);
-            fillr(dx + 33 + font_width(g_name, 14, FONT_REGULAR), dy + 84, 1, 18, C_INK);
-            font_draw(&g_r, "Enter: save   Esc: cancel", dx + 20, dy + dh - 34, 12, FONT_REGULAR, C_DIM);
+            text_draw(g_name, dx + 32, dy + 84, 14, FONT_REGULAR, C_INK);
+            fillr(dx + 33 + text_width(g_name, 14), dy + 84, 1, 18, C_INK);
+            text_draw("Enter: save   Esc: cancel", dx + 20, dy + dh - 34, 12, FONT_REGULAR, C_DIM);
         }
     }
-    omni_client_blit(&g_c, 0, 0, W, H, g_fb, W);
+    if (g_prev) {
+        int x0 = W, y0 = H, x1 = -1, y1 = -1, yy;
+        for (yy = 0; yy < H; yy++) {
+            const uint32_t *a = g_fb + (size_t)yy * (size_t)W;
+            const uint32_t *b = g_prev + (size_t)yy * (size_t)W;
+            int xx;
+            if (memcmp(a, b, (size_t)W * sizeof(uint32_t)) == 0)
+                continue;
+            if (yy < y0) y0 = yy;
+            y1 = yy;
+            for (xx = 0; xx < W && a[xx] == b[xx]; xx++) ;
+            if (xx < x0) x0 = xx;
+            for (xx = W - 1; xx >= 0 && a[xx] == b[xx]; xx--) ;
+            if (xx > x1) x1 = xx;
+        }
+        if (x1 >= x0 && y1 >= y0) {
+            int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+            if (omni_client_blit(&g_c, x0, y0, bw, bh,
+                                 g_fb + (size_t)y0 * (size_t)W + x0, W) == 0) {
+                for (yy = y0; yy <= y1; yy++)
+                    memcpy(g_prev + (size_t)yy * (size_t)W + x0,
+                           g_fb + (size_t)yy * (size_t)W + x0,
+                           (size_t)bw * sizeof(uint32_t));
+            }
+        }
+    } else {
+        omni_client_blit(&g_c, 0, 0, W, H, g_fb, W);
+    }
     g_redraw = 0;
 }
 
@@ -922,8 +1036,7 @@ static void click(int x, int y)
         if (row >= g_nline) row = g_nline - 1;
         if (row < 0) row = 0;
         g_cy = row;
-        g_cx = col < 0 ? 0 : col;
-        if (g_cx > (int)strlen(g_line[g_cy])) g_cx = (int)strlen(g_line[g_cy]);
+        g_cx = byte_of_col(g_line[g_cy], col < 0 ? 0 : col);
     }
     g_redraw = 1;
 }
@@ -933,7 +1046,7 @@ int main(int argc, char **argv)
     const char *home = getenv("HOME");
     snprintf(g_home, sizeof(g_home), "%s", home && *home && strcmp(home, "/") ? home : "/root");
     signal(SIGPIPE, SIG_IGN);
-    font_init();
+    g_use_font = font_init();
     copy_examples();
     if (omni_client_open(&g_c, "OmniOS Code") < 0)
         return 127;
@@ -947,7 +1060,8 @@ int main(int argc, char **argv)
         return 127;
     omni_client_want_pointer(&g_c);
     g_fb = malloc((size_t)W * (size_t)H * 4);
-    if (!g_fb)
+    g_prev = calloc((size_t)W * (size_t)H, 4);
+    if (!g_fb || !g_prev)
         return 1;
     raster_init(&g_r, g_fb, W, H, W);
     doc_clear();

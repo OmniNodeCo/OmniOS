@@ -4,7 +4,16 @@
  * App Store: discover the OmniOS app catalog, read an app's page, get
  * (install), open and remove apps. Installed apps appear in the Start menu
  * straight away (the desktop re-reads the catalog state every time the menu
- * opens). System apps are always installed.
+ * opens, and lists the .omni files in the user's Apps folder). System apps
+ * are always installed.
+ *
+ * Core apps are built into /usr/bin; "installing" one adds it to the Start
+ * menu. The other catalog apps are .omni packages published on GitHub (see
+ * /etc/omnios-store.conf): Get downloads <id>.omni to /tmp/omnios-store with
+ * wget, then "omx install" checks its seal and with OmniOS Defender and
+ * copies it into the user's Apps folder. Removing one deletes that file.
+ * Which ones are installed is kept in the catalog state file, reconciled
+ * with what is really in the Apps folder when the store opens.
  *
  * Mouse: click to select; click a Get/Open/Install button for the primary
  *        action; click a card (or the hero) for the app's page; the wheel or
@@ -20,6 +29,7 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -28,9 +38,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include "../gui/catalog.h"
 #include "../gui/client.h"
+#include "../gui/omnipkg.h"
 #include "../gui/wm.h"          /* OMNI_WM_TITLE_H, OMNI_TASKBAR_H */
 
 #define WIN_W        960
@@ -75,6 +87,10 @@
 #define DETAIL_CARD_Y   (DETAIL_TOP + 244)
 
 #define INSTALL_MS   700LL       /* the Get/Install animation           */
+#define STORE_DL_MS  12000LL     /* download bar fills to 85% in 12 s   */
+#define STORE_TMP_DIR "/tmp/omnios-store"
+#define STORE_CONF   "/etc/omnios-store.conf"
+#define STORE_URL_DEF "https://github.com/OmniNodeCo/OmniOS/releases/latest/download"
 
 /* opaque colours */
 #define C_TOP_A      0x1d4ed8
@@ -148,6 +164,8 @@ struct store {
     int  busy_i;            /* catalog index being installed, or -1       */
     int  busy_progress;     /* 0..100                                     */
     long long busy_t0;      /* monotonic ms when that install started     */
+    int  busy_pid;          /* wget / omx child of a store install, or -1 */
+    int  busy_stage;        /* store install: 0 = download, 1 = omx       */
     int  h;                 /* window content height                      */
     int  ptr_x, ptr_y, ptr_in;  /* last pointer position over the content */
     char query[64];
@@ -179,15 +197,122 @@ static const char *app_version(const struct omni_app_info *a)
     return (a->version && a->version[0]) ? a->version : "1.0";
 }
 
+/* ---- App Store packages (catalog.h: omni_app_store_pkg) -------------- */
+
+/* "$HOME/Apps/<id>.omni": where an installed store app lives */
+static void pkg_path(const struct omni_app_info *a, char *out, size_t n)
+{
+    char dir[PATH_MAX];
+    omni_pkg_user_dir(dir, sizeof(dir));
+    snprintf(out, n, "%s/%s.omni", dir, a->id);
+}
+
+/* where a download waits for omx install to check it */
+static void dl_path(const struct omni_app_info *a, char *out, size_t n)
+{
+    snprintf(out, n, "%s/%s.omni", STORE_TMP_DIR, a->id);
+}
+
+/* where the store gets its packages: OMNI_STORE_URL, else url= in
+ * OMNI_STORE_CONF (/etc/omnios-store.conf), else the OmniOS release page */
+static const char *store_url(void)
+{
+    static char url[512];
+    const char *env = getenv("OMNI_STORE_URL"), *conf = getenv("OMNI_STORE_CONF");
+    FILE *f;
+    char line[512];
+
+    if (env && *env) {
+        snprintf(url, sizeof(url), "%s", env);
+    } else {
+        snprintf(url, sizeof(url), "%s", STORE_URL_DEF);
+        if (!conf || !*conf)
+            conf = STORE_CONF;
+        f = fopen(conf, "r");
+        if (f) {
+            while (fgets(line, sizeof(line), f)) {
+                char *p = line, *v;
+                size_t l;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                if (strncmp(p, "url=", 4) != 0)
+                    continue;
+                v = p + 4;
+                l = strcspn(v, "\r\n");
+                while (l && (v[l - 1] == ' ' || v[l - 1] == '\t'))
+                    l--;
+                v[l] = '\0';
+                if (*v) {
+                    snprintf(url, sizeof(url), "%s", v);
+                    break;
+                }
+            }
+            fclose(f);
+        }
+    }
+    {
+        size_t l = strlen(url);
+        while (l && url[l - 1] == '/')
+            url[--l] = '\0';
+    }
+    return url;
+}
+
+/* a store app is in the Apps folder and reads as an .omni app */
+static int pkg_present(const struct omni_app_info *a)
+{
+    char p[PATH_MAX];
+    struct omni_pkg_info info;
+    pkg_path(a, p, sizeof(p));
+    if (omni_pkg_read_info(p, &info) != 0)
+        return 0;
+    omni_pkg_free(&info);
+    return 1;
+}
+
+/* keep the store apps in the state file in step with the Apps folder: a
+ * package that is gone is no longer installed, one put there shows up */
+static int store_reconcile(struct store *s)
+{
+    unsigned char before[OMNI_CATALOG_MAX];
+    int i, changed = 0;
+
+    memcpy(before, s->installed, sizeof(before));
+    for (i = 0; i < omni_catalog_n && i < OMNI_CATALOG_MAX; i++) {
+        const struct omni_app_info *a = &omni_catalog[i];
+        if (omni_app_store_pkg(a))
+            s->installed[i] = (unsigned char)(pkg_present(a) ? 1 : 0);
+    }
+    for (i = 0; i < OMNI_CATALOG_MAX; i++)
+        if (before[i] != s->installed[i])
+            changed = 1;
+    if (changed)
+        (void)omni_apps_save(s->installed);
+    return changed;
+}
+
 static int app_present(const struct omni_app_info *a)
 {
+    if (omni_app_store_pkg(a))
+        return 1;               /* offered by the App Store, not the image */
     return access(a->path, X_OK) == 0;
 }
 
-static void size_text(int i, char *out, size_t n)
+static void size_text(const struct store *s, int i, char *out, size_t n)
 {
+    const struct omni_app_info *a = &omni_catalog[i];
     struct stat sb;
-    if (stat(omni_catalog[i].path, &sb) != 0)
+    char p[PATH_MAX];
+
+    if (omni_app_store_pkg(a)) {
+        pkg_path(a, p, sizeof(p));
+        if (s->installed[i] && stat(p, &sb) == 0)
+            snprintf(out, n, "%ld KB", (long)((sb.st_size + 1023) / 1024));
+        else
+            snprintf(out, n, "Download");
+        return;
+    }
+    if (stat(a->path, &sb) != 0)
         snprintf(out, n, "Not in this image");
     else
         snprintf(out, n, "%ld KB", (long)((sb.st_size + 1023) / 1024));
@@ -601,12 +726,127 @@ static long long now_ms(void)
     return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
 }
 
-/* install (want = 1) or remove (want = 0) app i; sets the status line.
- * Returns 1 if the installed set changed. */
+/* mkdir -p */
+static void mkdir_p(const char *dir)
+{
+    char tmp[PATH_MAX], *p;
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    for (p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
+/* fork a detached child that runs path with argv (argv[0] is its name),
+ * with stdin/out/err on /dev/null and the default SIGCHLD so programs
+ * like omx and wget can wait for their own children; returns its pid or -1 */
+static pid_t spawn_detached(const char *path, const char *const argv[])
+{
+    pid_t pid = fork();
+    int fd;
+
+    if (pid != 0)
+        return pid;
+    setsid();
+    signal(SIGCHLD, SIG_DFL);
+    fd = open("/dev/null", O_RDWR);
+    if (fd >= 0) {
+        dup2(fd, 0);
+        dup2(fd, 1);
+        dup2(fd, 2);
+        if (fd > 2)
+            close(fd);
+    }
+    execv(path, (char *const *)argv);
+    _exit(127);
+}
+
+/* start downloading a store app's package with wget; 0 if it started */
+static int store_download_start(struct store *s, int app)
+{
+    const struct omni_app_info *a = &omni_catalog[app];
+    char tmp[PATH_MAX], url[768];
+    const char *av[8];
+    pid_t pid;
+
+    mkdir_p(STORE_TMP_DIR);
+    dl_path(a, tmp, sizeof(tmp));
+    unlink(tmp);
+    snprintf(url, sizeof(url), "%s/%s.omni", store_url(), a->id);
+    av[0] = "wget";
+    av[1] = "-q";
+    av[2] = "-T";
+    av[3] = "30";
+    av[4] = "-O";
+    av[5] = tmp;
+    av[6] = url;
+    av[7] = NULL;
+    pid = spawn_detached("/bin/wget", av);
+    if (pid < 0) {
+        snprintf(s->status, sizeof(s->status),
+                 "Couldn't download %s. Check your connection and try again.",
+                 a->name);
+        return -1;
+    }
+    s->busy_i = app;
+    s->busy_progress = 0;
+    s->busy_t0 = now_ms();
+    s->busy_pid = (int)pid;
+    s->busy_stage = 0;
+    s->blink = 1;
+    snprintf(s->status, sizeof(s->status), "Installing %s...", a->name);
+    return 0;
+}
+
+/* hand a downloaded package to omx install (seal check, Defender check,
+ * copy into the user's Apps folder); 0 if it started */
+static int store_omx_install(struct store *s, int app)
+{
+    const struct omni_app_info *a = &omni_catalog[app];
+    char tmp[PATH_MAX];
+    const char *av[4];
+    pid_t pid;
+
+    dl_path(a, tmp, sizeof(tmp));
+    av[0] = "omx";
+    av[1] = "install";
+    av[2] = tmp;
+    av[3] = NULL;
+    pid = spawn_detached("/usr/bin/omx", av);
+    if (pid < 0)
+        return -1;
+    s->busy_pid = (int)pid;
+    return 0;
+}
+
+/* end the busy state: throw the temporary download away and re-clamp */
+static void finish_busy(struct store *s)
+{
+    if (s->busy_i >= 0 && s->busy_i < omni_catalog_n) {
+        char tmp[PATH_MAX];
+        dl_path(&omni_catalog[s->busy_i], tmp, sizeof(tmp));
+        unlink(tmp);
+    }
+    s->busy_i = -1;
+    s->busy_progress = 0;
+    s->busy_pid = -1;
+    s->busy_stage = 0;
+    s->blink = 1;
+    clamp_sel(s);
+}
+
+/* install (want = 1) or remove (want = 0) a built-in app i; sets the
+ * status line. Returns 1 if the installed set changed. */
 static int store_set(struct store *s, int i, int want)
 {
     const struct omni_app_info *a = &omni_catalog[i];
 
+    if (omni_app_store_pkg(a))
+        return 0;               /* store packages: see install_tick/remove_action */
     if (a->system) {
         snprintf(s->status, sizeof(s->status),
                  "%s is part of OmniOS and is always installed.", a->name);
@@ -641,32 +881,31 @@ static int store_set(struct store *s, int i, int want)
 static void spawn_app(struct omni_client_conn *conn, struct store *s, int app)
 {
     const struct omni_app_info *a = &omni_catalog[app];
+    const char *av[4];
     pid_t pid;
 
-    if (!app_present(a)) {
-        snprintf(s->status, sizeof(s->status),
-                 "%s is not included in this OmniOS image.", a->name);
-        return;
-    }
-    pid = fork();
-    if (pid == 0) {
-        int fd = open("/dev/null", O_RDWR);
-        setsid();
-        signal(SIGCHLD, SIG_DFL);
-        if (fd >= 0) {
-            dup2(fd, 0);
-            dup2(fd, 1);
-            dup2(fd, 2);
-            if (fd > 2)
-                close(fd);
+    (void)conn;                 /* its fd is close-on-exec (see main) */
+    if (omni_app_store_pkg(a)) {
+        char p[PATH_MAX];
+        pkg_path(a, p, sizeof(p));
+        if (!s->installed[app] || !pkg_present(a)) {
+            snprintf(s->status, sizeof(s->status), "%s is not installed.", a->name);
+            return;
         }
-        if (conn && conn->fd > 2)
-            close(conn->fd);
-        if (a->arg)
-            execl(a->path, a->path, a->arg, (char *)NULL);
-        else
-            execl(a->path, a->path, (char *)NULL);
-        _exit(127);
+        av[0] = "omx";
+        av[1] = p;
+        av[2] = NULL;
+        pid = spawn_detached("/usr/bin/omx", av);
+    } else {
+        if (!app_present(a)) {
+            snprintf(s->status, sizeof(s->status),
+                     "%s is not included in this OmniOS image.", a->name);
+            return;
+        }
+        av[0] = a->path;
+        av[1] = a->arg;
+        av[2] = NULL;
+        pid = spawn_detached(a->path, av);
     }
     if (pid < 0)
         snprintf(s->status, sizeof(s->status), "Couldn't start %s: %s.",
@@ -697,6 +936,11 @@ static void primary_action(struct omni_client_conn *conn, struct store *s,
                  "%s is part of OmniOS and is always installed.", a->name);
         return;
     }
+    if (omni_app_store_pkg(a)) {
+        /* download from GitHub; install_tick() runs omx install after */
+        (void)store_download_start(s, app);
+        return;
+    }
     if (!app_present(a)) {
         snprintf(s->status, sizeof(s->status),
                  "%s is not included in this OmniOS image.", a->name);
@@ -724,6 +968,27 @@ static void remove_action(struct omni_client_conn *s_notused, struct store *s,
         snprintf(s->status, sizeof(s->status), "%s is not installed.", a->name);
         return;
     }
+    if (omni_app_store_pkg(a)) {            /* delete the package, then unmark */
+        char p[PATH_MAX];
+        pkg_path(a, p, sizeof(p));
+        if (unlink(p) != 0 && errno != ENOENT) {
+            snprintf(s->status, sizeof(s->status), "Couldn't remove %s: %s",
+                     a->name, strerror(errno));
+            return;
+        }
+        s->installed[app] = 0;
+        if (omni_apps_save(s->installed) != 0) {
+            s->installed[app] = 1;
+            snprintf(s->status, sizeof(s->status), "Couldn't save: %s",
+                     strerror(errno));
+            return;
+        }
+        snprintf(s->status, sizeof(s->status), "%s was uninstalled.", a->name);
+        if (s->detail == app && store_mode(s) == M_INSTALLED)
+            s->detail = -1;
+        clamp_sel(s);
+        return;
+    }
     if (store_set(s, app, 0)) {
         if (s->detail == app && store_mode(s) == M_INSTALLED)
             s->detail = -1;
@@ -731,32 +996,124 @@ static void remove_action(struct omni_client_conn *s_notused, struct store *s,
     }
 }
 
-/* advance the install animation from the clock; returns 1 when something
- * visible changed (including the install finishing) */
+/* advance the install animation / store download from the clock; returns 1
+ * when something visible changed (including the install finishing) */
 static int install_tick(struct store *s)
 {
-    int app = s->busy_i, p;
+    int app = s->busy_i, p, st = 0;
     long long el;
+    pid_t r;
 
     if (app < 0)
         return 0;
-    el = now_ms() - s->busy_t0;
-    p = (int)(el * 100 / INSTALL_MS);
-    if (p < 0)
-        p = 0;
-    if (p > 100)
-        p = 100;
-    if (p == s->busy_progress)
-        return 0;
-    s->busy_progress = p;
-    if (p >= 100) {
-        s->busy_i = -1;
-        s->busy_progress = 0;
-        s->blink = 1;
-        if (!store_set(s, app, 1)) {
-            /* it failed; the status line explains why */
+
+    if (!omni_app_store_pkg(&omni_catalog[app])) {  /* built-in: 700 ms bar */
+        el = now_ms() - s->busy_t0;
+        p = (int)(el * 100 / INSTALL_MS);
+        if (p < 0)
+            p = 0;
+        if (p > 100)
+            p = 100;
+        if (p == s->busy_progress)
+            return 0;
+        s->busy_progress = p;
+        if (p >= 100) {
+            s->busy_i = -1;
+            s->busy_progress = 0;
+            s->blink = 1;
+            if (!store_set(s, app, 1)) {
+                /* it failed; the status line explains why */
+            }
+            clamp_sel(s);
         }
-        clamp_sel(s);
+        return 1;
+    }
+
+    /* store app: wget downloads the package, then omx install checks it
+     * (seal, OmniOS Defender) and copies it into the Apps folder */
+    if (s->busy_pid <= 0) {
+        const struct omni_app_info *a = &omni_catalog[app];
+        finish_busy(s);
+        snprintf(s->status, sizeof(s->status),
+                 "Couldn't download %s. Check your connection and try again.",
+                 a->name);
+        return 1;
+    }
+    r = waitpid((pid_t)s->busy_pid, &st, WNOHANG);
+    if (r == 0) {                               /* still running */
+        if (s->busy_stage == 0) {               /* fake progress to 85% */
+            el = now_ms() - s->busy_t0;
+            p = (int)(el * 85 / STORE_DL_MS);
+            if (p < 0)
+                p = 0;
+            if (p > 85)
+                p = 85;
+            if (p != s->busy_progress) {
+                s->busy_progress = p;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (r < 0 && errno == EINTR)
+        return 0;
+    s->busy_pid = -1;                           /* this child is collected */
+
+    if (s->busy_stage == 0) {                   /* wget finished */
+        const struct omni_app_info *a = &omni_catalog[app];
+        char tmp[PATH_MAX];
+        struct stat sb;
+
+        dl_path(a, tmp, sizeof(tmp));
+        if (r < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0 ||
+            stat(tmp, &sb) != 0 || sb.st_size < 12) {
+            finish_busy(s);
+            snprintf(s->status, sizeof(s->status),
+                     "Couldn't download %s. Check your connection and try again.",
+                     a->name);
+            return 1;
+        }
+        if (store_omx_install(s, app) != 0) {
+            int e = errno;
+            finish_busy(s);
+            snprintf(s->status, sizeof(s->status), "Couldn't install %s: %s.",
+                     a->name, strerror(e));
+            return 1;
+        }
+        s->busy_stage = 1;
+        s->busy_progress = 90;
+        return 1;
+    }
+
+    /* omx install finished */
+    {
+        const struct omni_app_info *a = &omni_catalog[app];
+        char pp[PATH_MAX];
+        int ok = r > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && pkg_present(a);
+
+        pkg_path(a, pp, sizeof(pp));
+        if (ok) {
+            s->installed[app] = 1;
+            if (omni_apps_save(s->installed) != 0) {
+                int e = errno;
+                s->installed[app] = 0;
+                unlink(pp);
+                finish_busy(s);
+                snprintf(s->status, sizeof(s->status), "Couldn't save: %s",
+                         strerror(e));
+                return 1;
+            }
+            finish_busy(s);
+            snprintf(s->status, sizeof(s->status),
+                     "%s was installed. You'll find it in the Start menu.",
+                     a->name);
+        } else {
+            unlink(pp);                         /* nothing half-installed stays */
+            finish_busy(s);
+            snprintf(s->status, sizeof(s->status),
+                     "Couldn't install %s: the download didn't pass OmniOS's safety check.",
+                     a->name);
+        }
     }
     return 1;
 }
@@ -1116,7 +1473,7 @@ static void draw_detail(struct omni_client_conn *c, struct store *s, int app)
     omni_client_ftext(c, DETAIL_TX, DETAIL_TOP + 42, DETAIL_TW, OMNI_ALIGN_LEFT,
                       12, 0, C_DIM, pubver);
 
-    size_text(app, size, sizeof(size));
+    size_text(s, app, size, sizeof(size));
     line_y = DETAIL_TOP + 65;
     if (a->rating > 0) {
         omni_client_rfill(c, DETAIL_TX + 1, line_y + 4, 9, 9, 4, C_AMBER);
@@ -1193,6 +1550,9 @@ static void draw_detail(struct omni_client_conn *c, struct store *s, int app)
                 lab = "Status";
                 if (a->system)
                     snprintf(val, sizeof(val), "Built in to OmniOS");
+                else if (omni_app_store_pkg(a))
+                    snprintf(val, sizeof(val), "%s",
+                             installed ? "Installed" : "Available to install");
                 else if (installed)
                     snprintf(val, sizeof(val), "%s",
                              present ? "Installed" : "Installed (not in this image)");
@@ -1627,14 +1987,20 @@ int main(void)
     }
     omni_client_glass(&conn, OMNI_GLASS_LIGHT);
     omni_client_want_pointer(&conn);
-    signal(SIGCHLD, SIG_IGN);                   /* spawned apps reap themselves */
+    /* children (wget, omx and the apps opened here) must not keep the
+     * window-manager connection open, and SIGCHLD stays at its default so
+     * install_tick() can wait for them and omx can wait for Defender */
+    if (conn.fd > 2)
+        fcntl(conn.fd, F_SETFD, FD_CLOEXEC);
 
     memset(s, 0, sizeof(*s));
     s->h = h - OMNI_WM_TITLE_H;
     s->detail = -1;
     s->busy_i = -1;
+    s->busy_pid = -1;
     s->blink = 1;
     omni_apps_load(s->installed);
+    store_reconcile(s);                         /* state follows the Apps folder */
     clamp_sel(s);
     store_draw(&conn, s);
 
@@ -1704,6 +2070,9 @@ int main(void)
             break;
         if (s->busy_i >= 0 && install_tick(s))
             changed = 1;
+        if (s->busy_pid <= 0)                   /* reap apps we opened; the */
+            while (waitpid(-1, NULL, WNOHANG) > 0)  /* download/install is busy_pid */
+                ;
         if (changed)
             store_draw(&conn, s);
     }

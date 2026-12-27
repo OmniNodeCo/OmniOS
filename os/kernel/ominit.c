@@ -207,7 +207,7 @@ int main(int argc, char **argv)
     char *defender_args[] = { "/usr/bin/omnios-defender", "--daemon", (char *)NULL };
     pid_t shell = -1;
     time_t shell_started = 0;
-    int want_shell;
+    int want_shell, installed;
     struct sigaction sa;
     sigset_t loop_mask;
     (void)argc; (void)argv;
@@ -233,6 +233,10 @@ int main(int argc, char **argv)
 
     omni_mount_all();
     setup_stdio();
+    /* an installed system keeps its home folders and /var/lib/omnios on
+     * the OMNIOS_DATA partition; its boot partition is mounted for
+     * updates at /run/omnios/esp */
+    installed = omni_disk_mount();
 
     /* The kernel booted "quiet" (errors only), which keeps its hundreds of
      * boot messages from slowing the boot down. From here on messages reach
@@ -284,6 +288,21 @@ int main(int argc, char **argv)
     /* from here on those signals arrive only in sigsuspend() below;
      * g_mask0 is the mask to give children back */
     sigprocmask(SIG_BLOCK, &loop_mask, &g_mask0);
+
+    /* first run from the live image on a computer with a disk: the
+     * Windows-Setup-style installer offers to put OmniOS on the disk;
+     * "Try OmniOS" (or no disk at all) continues to the desktop */
+    if (!installed && !cmdline_has("omnios.noinstaller") &&
+        access("/usr/bin/omnios-install", X_OK) == 0 && omni_disk_has_target()) {
+        char *inst_args[] = { "/usr/bin/omnios-install", (char *)NULL };
+        pid_t ip = omni_spawn(inst_args);
+        if (ip > 0) {
+            int st;
+            while (waitpid(ip, &st, 0) < 0 && errno == EINTR)
+                ;
+            omni_reap();
+        }
+    }
 
     /* the graphical desktop, first: it is what the user waits for */
     omni_spawn(fbset_args);

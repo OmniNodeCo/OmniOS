@@ -143,6 +143,9 @@ struct omni_devs {
     int ev_abs_min[OMNI_EV_MAX][2];        /* [dev][0=X,1=Y] axis range   */
     int ev_abs_max[OMNI_EV_MAX][2];
     int ev_abs_cur[OMNI_EV_MAX][2];        /* last reported position      */
+    unsigned char ev_rel_dirty[OMNI_EV_MAX]; /* pending REL_X/Y this frame */
+    int ev_dx[OMNI_EV_MAX];                /* summed relative motion      */
+    int ev_dy[OMNI_EV_MAX];
 
     /* set by omni_devs_rescan(): does an evdev device already carry the
      * pointer (relative or absolute) / keyboard (EV_KEY+KEY_A)?  When

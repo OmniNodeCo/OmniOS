@@ -5,10 +5,11 @@
  * installed. Shared by the desktop shell (the Start menu lists the
  * installed apps) and the App Store (which installs and removes them).
  *
- * All apps are part of the image; "installing" one adds it to the Start
- * menu. The installed set is kept in OMNI_APPS_STATE, one app id per line;
- * without that file the preinstalled defaults apply. System apps are
- * always installed.
+ * Core apps are part of the image; the App Store also offers apps that
+ * are not: those are native .omni packages downloaded from GitHub into
+ * the user's Apps folder (see omni_app_store_pkg()). The installed set
+ * is kept in OMNI_APPS_STATE, one app id per line; without that file the
+ * preinstalled defaults apply. System apps are always installed.
  */
 #ifndef OMNI_OS_GUI_CATALOG_H
 #define OMNI_OS_GUI_CATALOG_H
@@ -41,6 +42,15 @@ struct omni_app_info {
 
 extern const struct omni_app_info omni_catalog[];
 extern const int omni_catalog_n;
+
+/* An app the App Store downloads from GitHub as a .omni package: not part
+ * of the OmniOS image, not preinstalled. The catalog keeps its listing;
+ * the program lives in the user's Apps folder as <id>.omni and is run
+ * through omx. Everything else is built in to /usr/bin. */
+static inline int omni_app_store_pkg(const struct omni_app_info *a)
+{
+    return !a->system && !a->preinstalled;
+}
 
 /* index of the app with this id, or -1 */
 int  omni_app_find(const char *id);

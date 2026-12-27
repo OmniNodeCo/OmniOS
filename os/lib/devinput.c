@@ -123,68 +123,100 @@ static void note_first_event(struct omni_devs *d, int idx, const char *kind)
     omni_console_puts(line);
 }
 
+/* End of an evdev frame (SYN_REPORT, or nothing more to read): emit the
+ * accumulated relative motion as one delta and the latest absolute
+ * position if either axis changed. */
+static void ev_flush_frame(struct omni_devs *d, int idx)
+{
+    if (d->ev_rel_dirty[idx]) {
+        d->ev_rel_dirty[idx] = 0;
+        if (d->ev_dx[idx] || d->ev_dy[idx])
+            omni_input_push_mouse(d->ev_dx[idx], d->ev_dy[idx]);
+        d->ev_dx[idx] = 0;
+        d->ev_dy[idx] = 0;
+    }
+    if (d->ev_abs_dirty[idx]) {
+        d->ev_abs_dirty[idx] = 0;
+        omni_input_push_abs(abs_norm(d, idx, 0), abs_norm(d, idx, 1));
+    }
+}
+
 static int read_ev(struct omni_devs *d, int idx)
 {
-    struct input_event ie;
+    struct input_event buf[64];
     ssize_t n;
-    int fd = d->ev_fd[idx];
+    int fd = d->ev_fd[idx], i, count;
 
     for (;;) {
-        n = read(fd, &ie, sizeof(ie));
+        n = read(fd, buf, sizeof(buf));
         if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            ev_flush_frame(d, idx);
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 return 0;
             return -1;
         }
-        if (n < (ssize_t)sizeof(ie))
+        if (n == 0) {
+            ev_flush_frame(d, idx);
             return 0;
+        }
+        count = (int)(n / (ssize_t)sizeof(buf[0]));
+        for (i = 0; i < count; i++) {
+            struct input_event *ie = &buf[i];
 
-        switch (ie.type) {
-        case EV_KEY:
-            note_first_event(d, idx, "key/button");
-            /* Mouse buttons ride the EV_KEY event type on evdev; keep
-             * them out of the keyboard stream.  1=left 2=middle 3=right.
-             * BTN_TOUCH is the "click" of touchscreens and tablets. */
-            switch (ie.code) {
-            case BTN_LEFT:
-            case BTN_TOUCH:  omni_input_push_button(1, ie.value); continue;
-            case BTN_MIDDLE: omni_input_push_button(2, ie.value); continue;
-            case BTN_RIGHT:  omni_input_push_button(3, ie.value); continue;
+            switch (ie->type) {
+            case EV_KEY:
+                /* keep pointer motion ahead of the button it came with */
+                ev_flush_frame(d, idx);
+                note_first_event(d, idx, "key/button");
+                /* Mouse buttons ride the EV_KEY event type on evdev; keep
+                 * them out of the keyboard stream.  1=left 2=middle 3=right.
+                 * BTN_TOUCH is the "click" of touchscreens and tablets. */
+                switch (ie->code) {
+                case BTN_LEFT:
+                case BTN_TOUCH:  omni_input_push_button(1, ie->value); continue;
+                case BTN_MIDDLE: omni_input_push_button(2, ie->value); continue;
+                case BTN_RIGHT:  omni_input_push_button(3, ie->value); continue;
+                default:
+                    break;
+                }
+                if (ie->value >= 0 && ie->value <= 2)
+                    ev_key(ie->code, ie->value);
+                break;
+            case EV_REL:
+                note_first_event(d, idx, "relative pointer");
+                if (ie->code == REL_X) {
+                    d->ev_dx[idx] += ie->value;
+                    d->ev_rel_dirty[idx] = 1;
+                } else if (ie->code == REL_Y) {
+                    d->ev_dy[idx] += ie->value;
+                    d->ev_rel_dirty[idx] = 1;
+                } else if (ie->code == REL_WHEEL) {
+                    ev_flush_frame(d, idx);
+                    omni_input_push_button(ie->value > 0 ? 4 : 5, 1);
+                } else if (ie->code == REL_HWHEEL) {
+                    ev_flush_frame(d, idx);
+                    omni_input_push_button(ie->value > 0 ? 6 : 7, 1);
+                }
+                break;
+            case EV_ABS:
+                /* Absolute pointers (VMware vmmouse, USB/virtio tablets)
+                 * report only the axes that changed; remember them and emit
+                 * one position per SYN_REPORT frame. */
+                if (d->ev_abs[idx] && (ie->code == ABS_X || ie->code == ABS_Y)) {
+                    note_first_event(d, idx, "absolute pointer");
+                    d->ev_abs_cur[idx][ie->code == ABS_Y ? 1 : 0] = ie->value;
+                    d->ev_abs_dirty[idx] = 1;
+                }
+                break;
+            case EV_SYN:
+                if (ie->code == SYN_REPORT)
+                    ev_flush_frame(d, idx);
+                break;
             default:
                 break;
             }
-            if (ie.value >= 0 && ie.value <= 2)
-                ev_key(ie.code, ie.value);
-            break;
-        case EV_REL:
-            note_first_event(d, idx, "relative pointer");
-            if (ie.code == REL_X)
-                omni_input_push_mouse(ie.value, 0);
-            else if (ie.code == REL_Y)
-                omni_input_push_mouse(0, ie.value);
-            else if (ie.code == REL_WHEEL)
-                omni_input_push_button(ie.value > 0 ? 4 : 5, 1);
-            else if (ie.code == REL_HWHEEL)
-                omni_input_push_button(ie.value > 0 ? 6 : 7, 1);
-            break;
-        case EV_ABS:
-            /* Absolute pointers (VMware vmmouse, USB/virtio tablets)
-             * report only the axes that changed; remember them and emit
-             * one position per SYN_REPORT frame. */
-            if (d->ev_abs[idx] && (ie.code == ABS_X || ie.code == ABS_Y)) {
-                note_first_event(d, idx, "absolute pointer");
-                d->ev_abs_cur[idx][ie.code == ABS_Y ? 1 : 0] = ie.value;
-                d->ev_abs_dirty[idx] = 1;
-            }
-            break;
-        case EV_SYN:
-            if (ie.code == SYN_REPORT && d->ev_abs_dirty[idx]) {
-                d->ev_abs_dirty[idx] = 0;
-                omni_input_push_abs(abs_norm(d, idx, 0), abs_norm(d, idx, 1));
-            }
-            break;
-        default:
-            break;
         }
     }
 }
@@ -195,30 +227,44 @@ static int read_ev(struct omni_devs *d, int idx)
 
 static int read_mice(struct omni_devs *d, int fd)
 {
-    unsigned char p[3];
+    static unsigned char buf[192 + 3];
+    static int carry_n, carry_fd = -1;
     ssize_t n;
+    int total, i;
 
     (void)d;
+    if (fd != carry_fd) {
+        carry_fd = fd;
+        carry_n = 0;
+    }
     for (;;) {
-        n = read(fd, p, 3);
+        n = read(fd, buf + carry_n, 192);
         if (n < 0) {
+            if (errno == EINTR)
+                continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 return 0;
             return -1;
         }
-        if (n < 3)
+        if (n == 0)
             return 0;
+        total = carry_n + (int)n;
+        for (i = 0; i + 3 <= total; i += 3) {
+            const unsigned char *p = buf + i;
+            if (p[0] & 0x08) /* sync bit always set in ImPS/2 */
+                omni_input_push_mouse((int)(int8_t)p[1], (int)(int8_t)(-p[2]));
 
-        if (p[0] & 0x08) /* sync bit always set in ImPS/2 */
-            omni_input_push_mouse((int)(int8_t)p[1], (int)(int8_t)(-p[2]));
-
-        /* button transitions come on their own packet, so report the
-         * resulting state (press AND release) every time so the desktop
-         * sees a full click.  BTN_LEFT 1, BTN_MIDDLE 2 (bit 0x04),
-         * BTN_RIGHT 3 (bit 0x02). */
-        omni_input_push_button(1, (p[0] & 0x01) ? 1 : 0);
-        omni_input_push_button(2, (p[0] & 0x04) ? 1 : 0);
-        omni_input_push_button(3, (p[0] & 0x02) ? 1 : 0);
+            /* button transitions come on their own packet, so report the
+             * resulting state (press AND release) every time so the desktop
+             * sees a full click.  BTN_LEFT 1, BTN_MIDDLE 2 (bit 0x04),
+             * BTN_RIGHT 3 (bit 0x02). */
+            omni_input_push_button(1, (p[0] & 0x01) ? 1 : 0);
+            omni_input_push_button(2, (p[0] & 0x04) ? 1 : 0);
+            omni_input_push_button(3, (p[0] & 0x02) ? 1 : 0);
+        }
+        carry_n = total - i;
+        if (carry_n > 0)
+            memmove(buf, buf + i, (size_t)carry_n);
     }
 }
 
@@ -416,6 +462,9 @@ static void evdev_classify(struct omni_devs *d, int i)
                                     evdev_test_bit(fd, EV_KEY, BTN_TOUCH)));
     d->ev_seen[i] = 0;
     d->ev_abs_dirty[i] = 0;
+    d->ev_rel_dirty[i] = 0;
+    d->ev_dx[i] = 0;
+    d->ev_dy[i] = 0;
 
     for (axis = 0; axis < 2; axis++) {
         struct input_absinfo ai;

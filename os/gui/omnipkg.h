@@ -18,6 +18,10 @@
  *            source                                          (first, once)
  *     ICON   the app's picture: 48 x 48 pixels, R G B A bytes  (optional)
  *     CODE   the program: OmniScript bytecode ("OMS1...")        (once)
+ *     BIN    a native program: a static ELF executable; comes instead
+ *            of CODE for the App Store's native apps. omx checks the
+ *            seal and runs it from /run/omni-apps/<sha256>.bin, with
+ *            OMNI_APP_PATH (the .omni file) and OMNI_APP_NAME set  (once)
  *     FILE   a file the app carries: u16 name length, the name, the
  *            data; the program reads it with resource(name) or shows it
  *            with image(name)                         (any number, optional)

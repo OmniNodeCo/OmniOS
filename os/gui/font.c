@@ -264,7 +264,7 @@ static int run(struct raster *r, const char *s, int n, int x, int base, int px,
             cp = ' ';
         pen += kern(face, px, prev, cp);
         at = pen < 0 ? 0 : pen;
-        sub = px > 40 ? 0 : (int)((at & 63) >> 4);
+        sub = px <= 16 ? 0 : (int)((at & 63) >> 4);
         g = glyph_get(face, px, cp, sub);
         if (max_w >= 0 && (pen + g->adv + 32) / 64 > max_w)
             break;
@@ -347,6 +347,8 @@ int font_draw_clip(struct raster *r, const char *s, int x, int y, int px,
     if (w <= max_w)
         return font_draw(r, s, x, y, px, face, rgb);
     ew = font_width(ell, px, face);
+    if (max_w < ew)
+        return 0;
     used = font_fit(s, px, face, max_w - ew);
     while (used > 0 && s[used - 1] == ' ')
         used--;

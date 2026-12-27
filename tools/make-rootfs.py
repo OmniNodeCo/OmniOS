@@ -23,6 +23,7 @@ Layout produced:
                              ominit)
     /usr/share/omnios/apps   the apps that come with OmniOS (.omni, in Start)
     /etc/omnios-update.conf  where OmniOS Update finds new releases
+    /etc/omnios-store.conf   where the App Store finds its .omni packages
     /etc/passwd, /etc/group, /etc/shadow
     /etc/profile             interactive ash environment (Terminal)
     /etc/omnios-release      identity
@@ -155,13 +156,14 @@ def main():
     # ominit            the PID-1 init (replaces BusyBox init)
     # omnios-desktop    the desktop shell (window manager + display server)
     # omnios-*          bundled desktop apps
+    # (the App Store's apps - Task Manager, Clock, Calendar and the games -
+    # are not part of the image: they come as .omni packages, see
+    # tools/make-store.py, and the App Store downloads them from GitHub)
     for b in ("ominit", "omnios-desktop", "omnios-term", "omnios-files",
               "omnios-calc", "omnios-edit", "omnios-sysinfo", "omnios-about",
-              "omnios-store", "omnios-clock", "omnios-snake",
-              "omnios-settings", "omnios-taskmgr", "omnios-calendar",
-              "omnios-mines", "omnios-2048", "omnios-tictactoe",
-              "omnios-update", "omnios-browser", "omx", "omnios-code",
-              "omnios-defender"):
+              "omnios-store", "omnios-settings", "omnios-update",
+              "omnios-browser", "omx", "omnios-code", "omnios-defender",
+              "omnios-install"):
         s = os.path.join(OS_BIN, b)
         if os.path.exists(s):
             dst = os.path.join(OUT, "usr", "bin", b)
@@ -203,6 +205,7 @@ def main():
         except (OSError, subprocess.SubprocessError) as e:
             print("make-rootfs: WARN: couldn't build the %s app: %s" % (name, e),
                   file=sys.stderr)
+    build_store_packages()
     defs = os.path.join(REPO, "tools", "defender", "omnios-defs.txt")
     dd = os.path.join(OUT, "var", "lib", "omnios", "defender")
     os.makedirs(dd, exist_ok=True)
@@ -257,13 +260,16 @@ def main():
     w("etc/resolv.conf", "nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
     w("etc/init.d/network", _NETWORK, 0o755)
     w("usr/share/udhcpc/default.script", _UDHCPC_SCRIPT, 0o755)
-    # OmniOS Update's release feed: this repository's latest GitHub release
-    # (a fork's CI builds point at the fork)
+    # OmniOS Update's release feed and the App Store's packages: this
+    # repository's latest GitHub release (a fork's CI builds point at the fork)
     repo = os.environ.get("GITHUB_REPOSITORY") or "OmniNodeCo/OmniOS"
     w("etc/omnios-update.conf",
       "# OmniOS Update: the feed published with each release\n"
       "url=https://github.com/%s/releases/latest/download/omnios-update.txt\n"
       % repo)
+    w("etc/omnios-store.conf",
+      "# App Store: where the .omni packages are published with each release\n"
+      "url=https://github.com/%s/releases/latest/download\n" % repo)
     w("etc/fstab",
       "proc  /proc proc  defaults 0 0\n"
       "sysfs /sys sysfs defaults 0 0\n"
@@ -277,6 +283,25 @@ def w(rel, content, mode=0o644):
     with open(p, "w") as f:
         f.write(content)
     os.chmod(p, mode)
+
+
+def build_store_packages():
+    """Pack the App Store's apps into build/out/store/*.omni (make-store.py);
+    CI uploads them with the ISO and the release publishes them on GitHub."""
+    tool = os.path.join(REPO, "tools", "make-store.py")
+    if not os.path.exists(tool):
+        print("make-rootfs: WARN: %s is missing: no store packages." % tool,
+              file=sys.stderr)
+        return
+    try:
+        r = subprocess.run([sys.executable, tool], timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("make-rootfs: WARN: couldn't build the App Store packages: %s" % e,
+              file=sys.stderr)
+        return
+    if r.returncode != 0:
+        print("make-rootfs: WARN: some App Store packages weren't built",
+              file=sys.stderr)
 
 
 # Every applet symlink the system may reference (/bin/<name>).

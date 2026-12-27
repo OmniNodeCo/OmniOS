@@ -16,7 +16,10 @@
 #include "catalog.h"
 
 /* Start menu order. The last four fields are the store listing (publisher,
- * version, rating x 10, ratings); 0/NULL fall back to generic values. */
+ * version, rating x 10, ratings); 0/NULL fall back to generic values.
+ * The apps that are neither system nor preinstalled are the App Store's
+ * .omni packages (tools/make-store.py, path = their binary before
+ * packing): installed, they live in the user's Apps folder as <id>.omni. */
 const struct omni_app_info omni_catalog[] = {
     { "terminal", "Terminal",     "/usr/bin/omnios-term",    "System",
       "Command line with a real shell (ash).",                 1, 1, 0x334155, '>', NULL, NULL,

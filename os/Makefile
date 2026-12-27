@@ -33,14 +33,15 @@ BIN       := omnios-desktop ominit omnios-term omnios-files omnios-calc \
              omnios-edit omnios-sysinfo omnios-about omnios-store \
              omnios-clock omnios-snake omnios-settings omnios-taskmgr \
              omnios-calendar omnios-mines omnios-2048 omnios-tictactoe \
-             omnios-update omnios-browser omx omnios-code omnios-defender
+             omnios-update omnios-browser omx omnios-code omnios-defender \
+             omnios-install
 
 # --- object lists -----------------------------------------------------
 LIB_OBJ := lib/raster.o lib/canvas.o lib/osfb.o lib/input.o lib/devinput.o
 GUI_OBJ := gui/wm.o gui/protocol.o gui/client.o gui/shell.o gui/desktop.o \
            gui/catalog.o gui/theme.o gui/scenes.o gui/icons.o gui/font.o gui/settings.o gui/account.o \
            gui/updstat.o gui/netinfo.o gui/omnipkg.o
-KER_OBJ := kernel/ominit.o kernel/ommount.o
+KER_OBJ := kernel/ominit.o kernel/ommount.o kernel/omdisk.o
 
 APP_OBJ := apps/app.o
 
@@ -84,8 +85,8 @@ $(OUTDIR)/omnios-about: apps/about.o $(APP_OBJ) gui/client.o gui/protocol.o
 	@mkdir -p $(OUTDIR)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-# App Store + the apps it offers
-$(OUTDIR)/omnios-store: apps/store.o gui/catalog.o gui/client.o gui/protocol.o
+# App Store + the catalog; reads the .omni packages it downloads (omnipkg.o)
+$(OUTDIR)/omnios-store: apps/store.o gui/catalog.o gui/client.o gui/protocol.o gui/omnipkg.o
 	@mkdir -p $(OUTDIR)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
@@ -102,6 +103,13 @@ $(OUTDIR)/omnios-settings: apps/settings.o gui/settings.o gui/account.o \
 		gui/theme.o gui/scenes.o gui/icons.o gui/font.o lib/raster.o lib/canvas.o
 	@mkdir -p $(OUTDIR)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+# OmniOS installer: partitions and formats a disk, copies the kernel to its
+# EFI System Partition and seeds the persistent data partition
+$(OUTDIR)/omnios-install: apps/install.o lib/raster.o lib/canvas.o lib/osfb.o \
+		lib/input.o lib/devinput.o
+	@mkdir -p $(OUTDIR)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LDLIBS)
 
 # OmniOS Update: no window of its own (Settings and the desktop show it)
 $(OUTDIR)/omnios-update: apps/update.o gui/updstat.o gui/settings.o gui/catalog.o lib/sha256.o
@@ -157,12 +165,16 @@ $(OUTDIR)/omnios-tictactoe: apps/tictactoe.o gui/client.o gui/protocol.o
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-# the compositor's pixel loops (glass, blur, blending) are built for speed
-gui/theme.o lib/raster.o: CFLAGS += -O2
+# the compositor's pixel loops (glass, blur, blending) are built for speed;
+# the text rasterizer, window manager and shell loop run every frame too
+gui/theme.o lib/raster.o gui/font.o gui/wm.o gui/shell.o lib/canvas.o \
+gui/client.o gui/protocol.o lib/input.o lib/devinput.o \
+apps/oms.o apps/html.o apps/code.o apps/store.o: CFLAGS += -O2
 
 lib/gfx.o: lib/gfx.c lib/omni.h
 kernel/ominit.o: kernel/ominit.c kernel/ominit.h
 kernel/ommount.o: kernel/ommount.c kernel/ominit.h
+kernel/omdisk.o: kernel/omdisk.c kernel/ominit.h
 gui/desktop.o: gui/shell.h
 gui/shell.o: gui/shell.h gui/wm.h gui/widgets.h gui/catalog.h gui/theme.h gui/settings.h gui/account.h gui/updstat.h gui/netinfo.h gui/omnipkg.h
 gui/catalog.o: gui/catalog.h
@@ -183,7 +195,7 @@ gui/client.o: gui/client.h gui/protocol.h
 apps/app.o: apps/app.h gui/client.h gui/wm.h
 apps/terminal.o: apps/vt.h gui/client.h gui/wm.h
 apps/vt.o: apps/vt.h
-apps/store.o: gui/catalog.h gui/client.h gui/wm.h
+apps/store.o: gui/catalog.h gui/client.h gui/wm.h gui/omnipkg.h
 apps/clock.o apps/snake.o apps/taskmgr.o apps/calendar.o apps/mines.o \
 apps/game2048.o apps/tictactoe.o: gui/client.h gui/wm.h
 apps/files.o: apps/app.h gui/client.h gui/omnipkg.h
@@ -198,6 +210,7 @@ apps/calc.o: apps/app.h gui/client.h
 apps/edit.o: gui/client.h gui/wm.h
 apps/sysinfo.o: apps/app.h gui/client.h
 apps/about.o: apps/app.h gui/client.h
+apps/install.o: lib/omni.h
 lib/raster.o lib/canvas.o lib/osfb.o lib/input.o lib/devinput.o: lib/omni.h
 
 install: all
