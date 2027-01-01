@@ -86,7 +86,7 @@ $(OUTDIR)/omnios-about: apps/about.o $(APP_OBJ) gui/client.o gui/protocol.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # App Store + the catalog; reads the .omni packages it downloads (omnipkg.o)
-$(OUTDIR)/omnios-store: apps/store.o gui/catalog.o gui/client.o gui/protocol.o gui/omnipkg.o
+$(OUTDIR)/omnios-store: apps/store.o gui/catalog.o gui/client.o gui/protocol.o gui/omnipkg.o lib/json.o
 	@mkdir -p $(OUTDIR)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
@@ -196,7 +196,8 @@ gui/client.o: gui/client.h gui/protocol.h
 apps/app.o: apps/app.h gui/client.h gui/wm.h
 apps/terminal.o: apps/vt.h gui/client.h gui/wm.h
 apps/vt.o: apps/vt.h
-apps/store.o: gui/catalog.h gui/client.h gui/wm.h gui/omnipkg.h
+apps/store.o: gui/catalog.h gui/client.h gui/wm.h gui/omnipkg.h lib/json.h
+lib/json.o: lib/json.h
 apps/clock.o apps/snake.o apps/taskmgr.o apps/calendar.o apps/mines.o \
 apps/game2048.o apps/tictactoe.o: gui/client.h gui/wm.h
 apps/files.o: apps/app.h gui/client.h gui/omnipkg.h

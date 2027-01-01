@@ -8,13 +8,14 @@
  * are always installed.
  *
  * Core system apps are built into /usr/bin. The other apps are .omni
- * packages published on GitHub (see /etc/omnios-store.conf): the listing
- * itself is fetched at run time from <store url>/catalog.txt, so the App
- * Store adds new apps without a new image. Get downloads <id>.omni to
+ * packages published in the repository's store/ folder (see
+ * /etc/omnios-store.conf): the listing itself is fetched at run time from
+ * <store url>/apps.json, so the App Store adds new apps without a new
+ * image and every app's icon comes with it. Get downloads <id>.omni to
  * /tmp/omnios-store with wget, then "omx install" checks its seal and with
  * OmniOS Defender and copies it into the user's Apps folder. Removing one
  * deletes that file; apps that are installed in the Apps folder without
- * being in catalog.txt (sideloaded .omni files) are listed under Installed
+ * being in apps.json (sideloaded .omni files) are listed under Installed
  * too. Whether a package is installed is simply whether its file is there.
  *
  * Mouse: click to select; click a Get/Open/Install button for the primary
@@ -48,6 +49,7 @@
 #include "../gui/client.h"
 #include "../gui/omnipkg.h"
 #include "../gui/wm.h"          /* OMNI_WM_TITLE_H, OMNI_TASKBAR_H */
+#include "../lib/json.h"        /* the App Store's catalog.json */
 
 #define WIN_W        960
 #define WIN_H        660
@@ -92,9 +94,9 @@
 
 #define STORE_DL_MS  12000LL     /* download bar fills to 85% in 12 s   */
 #define STORE_TMP_DIR "/tmp/omnios-store"
-#define STORE_CATALOG STORE_TMP_DIR "/catalog.txt"
+#define STORE_CATALOG STORE_TMP_DIR "/catalog.json"
 #define STORE_CONF   "/etc/omnios-store.conf"
-#define STORE_URL_DEF "https://github.com/OmniNodeCo/OmniOS/releases/latest/download"
+#define STORE_URL_DEF "https://raw.githubusercontent.com/OmniNodeCo/OmniOS/dev/store"
 #define STORE_MAX_APPS 64         /* system + catalog.txt + sideloaded apps */
 
 /* opaque colours */
@@ -168,8 +170,8 @@ enum { CAT_LOADING, CAT_READY, CAT_FAILED };
 struct store_app {
     struct omni_app_info info;
     char id[80], name[80], category[32], summary[200];
-    char publisher[64], version[32], path[160];
-    int  from_catalog;      /* listed in the remote catalog.txt            */
+    char publisher[64], version[32], path[160], url[512];
+    int  from_catalog;      /* listed in the remote catalog.json            */
 };
 
 struct store {
@@ -900,61 +902,78 @@ static pid_t spawn_detached(const char *path, const char *const argv[])
     _exit(127);
 }
 
-/* ---- remote catalog: <store url>/catalog.txt ------------------------ */
+/* ---- remote catalog: <store url>/catalog.json ------------------------ */
 
-static char *trim(char *s)
+/* copy a JSON string field into dst (trimmed); returns 1 if present */
+static int json_str_field(const struct json *o, const char *key, char *dst,
+                          size_t n)
 {
-    char *e;
-    while (*s == ' ' || *s == '\t')
-        s++;
-    e = s + strlen(s);
-    while (e > s && (e[-1] == ' ' || e[-1] == '\t' ||
-                     e[-1] == '\r' || e[-1] == '\n'))
-        *--e = '\0';
-    return s;
+    const struct json *v = json_object(o, key);
+    const char *s = json_string(v);
+
+    if (!s)
+        return 0;
+    snprintf(dst, n, "%s", s);
+    return 1;
 }
 
-/* parse catalog.txt (one app per line: id, name, category, author, version,
- * glyph, colour, description separated by tabs) into s->app: new apps are
- * appended, known package apps get their listing refreshed; returns the
- * number of valid entries. System apps keep their built-in listing. */
+/* parse catalog.json ({"apps":[{id,name,category,author,version,glyph,
+ * color,description,icon,url}, ...]}) into s->app: new apps are appended,
+ * known package apps get their listing refreshed; returns the number of
+ * valid entries. System apps keep their built-in listing. */
 static int catalog_parse(struct store *s)
 {
     FILE *f = fopen(STORE_CATALOG, "r");
-    char line[1024];
-    int valid = 0;
+    char buf[8192];
+    size_t n = 0, r;
+    struct json *root, *apps, *a;
+    int valid = 0, i;
 
     if (!f)
         return 0;
-    while (fgets(line, sizeof(line), f)) {
-        char *fields[8], *p = line, *q;
-        int nf = 0, i, idx;
+    while ((r = fread(buf + n, 1, sizeof(buf) - 1 - n, f)) > 0) {
+        n += r;
+        if (n >= sizeof(buf) - 1)
+            break;
+    }
+    fclose(f);
+    buf[n] = '\0';
+    root = json_parse(buf, n, NULL, 0);
+    if (!root)
+        return 0;
+    apps = json_object(root, "apps");
+    if (!apps || apps->type != JSON_ARRAY) {
+        json_free(root);
+        return 0;
+    }
+    for (i = 0; i < json_array_size(apps); i++) {
+        a = json_array(apps, i);
+        char id[80], name[80], category[32], author[64], version[32];
+        char glyph[8], color[16], summary[200], url[512];
+        int idx;
         struct store_app *e;
 
-        q = strchr(line, '\n');
-        if (q)
-            *q = '\0';
-        q = strchr(line, '\r');
-        if (q)
-            *q = '\0';
-        p = trim(line);
-        if (!*p || *p == '#')
+        if (!json_object(a, "id") || !json_object(a, "name"))
             continue;
-        fields[nf++] = p;
-        while (nf < 8 && (p = strchr(p, '\t')) != NULL) {
-            *p++ = '\0';
-            fields[nf++] = p;
-        }
-        if (nf < 2)
+        id[0] = name[0] = category[0] = author[0] = version[0] = 0;
+        glyph[0] = color[0] = summary[0] = url[0] = 0;
+        json_str_field(a, "id", id, sizeof(id));
+        json_str_field(a, "name", name, sizeof(name));
+        json_str_field(a, "category", category, sizeof(category));
+        json_str_field(a, "author", author, sizeof(author));
+        json_str_field(a, "version", version, sizeof(version));
+        json_str_field(a, "glyph", glyph, sizeof(glyph));
+        json_str_field(a, "color", color, sizeof(color));
+        json_str_field(a, "description", summary, sizeof(summary));
+        json_str_field(a, "url", url, sizeof(url));
+        if (!id[0] || !name[0])
             continue;
-        for (i = 0; i < nf; i++)
-            fields[i] = trim(fields[i]);
-        for (i = nf; i < 8; i++)
-            fields[i] = "";
-        if (!fields[0][0] || !fields[1][0])
-            continue;
+        if (!glyph[0])
+            snprintf(glyph, sizeof(glyph), "%c", name[0]);
+        if (!color[0])
+            snprintf(color, sizeof(color), "#3b82f6");
 
-        idx = find_app_id(s, fields[0]);
+        idx = find_app_id(s, id);
         if (idx >= 0) {
             if (s->app[idx].info.system)
                 continue;
@@ -965,20 +984,20 @@ static int catalog_parse(struct store *s)
             e = &s->app[s->n_apps];
             memset(e, 0, sizeof(*e));
         }
-        snprintf(e->id, sizeof(e->id), "%s", fields[0]);
-        snprintf(e->name, sizeof(e->name), "%s", fields[1]);
+        snprintf(e->id, sizeof(e->id), "%s", id);
+        snprintf(e->name, sizeof(e->name), "%s", name);
         snprintf(e->category, sizeof(e->category), "%s",
-                 fields[2][0] ? fields[2] : "Other");
+                 category[0] ? category : "Other");
         snprintf(e->publisher, sizeof(e->publisher), "%s",
-                 fields[3][0] ? fields[3] : "OmniOS");
+                 author[0] ? author : "OmniOS");
         snprintf(e->version, sizeof(e->version), "%s",
-                 fields[4][0] ? fields[4] : "1.0");
-        snprintf(e->summary, sizeof(e->summary), "%s", fields[7]);
-        e->info.color = omni_pkg_color(fields[6]);
+                 version[0] ? version : "1.0");
+        snprintf(e->summary, sizeof(e->summary), "%s", summary);
+        snprintf(e->url, sizeof(e->url), "%s", url);
+        e->info.color = omni_pkg_color(color);
         if (!e->info.color)
             e->info.color = 0x3b82f6;
-        e->info.glyph = fields[5][0] ? fields[5][0] :
-                        (e->name[0] ? e->name[0] : '?');
+        e->info.glyph = glyph[0] ? glyph[0] : (e->name[0] ? e->name[0] : '?');
         e->info.system = 0;
         e->info.preinstalled = 0;
         e->from_catalog = 1;
@@ -987,11 +1006,11 @@ static int catalog_parse(struct store *s)
             s->n_apps++;
         valid++;
     }
-    fclose(f);
+    json_free(root);
     return valid;
 }
 
-/* start fetching catalog.txt with wget in the background; 0 if it started */
+/* start fetching catalog.json with wget in the background; 0 if it started */
 static int catalog_fetch_start(struct store *s)
 {
     char url[640];
@@ -1000,7 +1019,7 @@ static int catalog_fetch_start(struct store *s)
 
     mkdir_p(STORE_TMP_DIR);
     unlink(STORE_CATALOG);
-    snprintf(url, sizeof(url), "%s/catalog.txt", store_url());
+    snprintf(url, sizeof(url), "%s/apps.json", store_url());
     av[0] = "wget";
     av[1] = "-q";
     av[2] = "-T";
@@ -1055,6 +1074,7 @@ static int catalog_tick(struct store *s)
 static int store_download_start(struct store *s, int app)
 {
     const struct omni_app_info *a = &s->app[app].info;
+    const struct store_app *e = &s->app[app];
     char tmp[PATH_MAX], url[768];
     const char *av[8];
     pid_t pid;
@@ -1062,7 +1082,10 @@ static int store_download_start(struct store *s, int app)
     mkdir_p(STORE_TMP_DIR);
     dl_path(a, tmp, sizeof(tmp));
     unlink(tmp);
-    snprintf(url, sizeof(url), "%s/%s.omni", store_url(), a->id);
+    if (e->url[0])
+        snprintf(url, sizeof(url), "%s", e->url);
+    else
+        snprintf(url, sizeof(url), "%s/%s.omni", store_url(), a->id);
     av[0] = "wget";
     av[1] = "-q";
     av[2] = "-T";
