@@ -25,8 +25,8 @@
  * Keys:  arrows select, Home/End, PgUp/PgDn, Enter opens the selected app's
  *        page, Space gets (installs) or removes it, Delete removes, R
  *        retries loading the catalog after a failure, Esc (or Backspace)
- *        leaves a page, Esc clears or leaves the search, and Esc on the
- *        main view closes the window.
+ *        leaves a page, Esc clears or leaves the search, D opens the debug log,
+ *        and Esc on the main view closes the window.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -37,6 +37,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -194,6 +195,8 @@ struct store {
     int  ptr_x, ptr_y, ptr_in;  /* last pointer position over the content */
     char query[64];
     char status[200];
+    int  dbg_open;              /* D: show the App Store debug log    */
+    int  dbg_scroll;            /* log lines scrolled up from the end  */
 };
 
 static struct store g_st;
@@ -902,6 +905,47 @@ static pid_t spawn_detached(const char *path, const char *const argv[])
     _exit(127);
 }
 
+/* ------------------------------------------------------------------ */
+/* logging: every App Store action goes to ~/.omnios-store.log        */
+/* ------------------------------------------------------------------ */
+
+/* the log file: the user's home when there is one, /tmp otherwise */
+static const char *store_log_path(char *out, size_t n)
+{
+    const char *home = getenv("HOME");
+
+    if (home && *home && strcmp(home, "/") != 0) {
+        snprintf(out, n, "%s/.omnios-store.log", home);
+        return out;
+    }
+    mkdir_p(STORE_TMP_DIR);
+    snprintf(out, n, "%s/debug.log", STORE_TMP_DIR);
+    return out;
+}
+
+/* append one timestamped line; logging must never break the App Store */
+static void log_msg(const char *fmt, ...)
+{
+    char path[512], ts[40], line[700];
+    time_t t = time(NULL);
+    struct tm tmv;
+    FILE *f;
+    va_list ap;
+
+    localtime_r(&t, &tmv);
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
+    f = fopen(store_log_path(path, sizeof(path)), "a");
+    if (!f)
+        return;
+    snprintf(line, sizeof(line), "%s  ", ts);
+    va_start(ap, fmt);
+    vsnprintf(line + strlen(line), sizeof(line) - strlen(line), fmt, ap);
+    va_end(ap);
+    fputs(line, f);
+    fputc('\n', f);
+    fclose(f);
+}
+
 /* ---- remote catalog: <store url>/catalog.json ------------------------ */
 
 /* copy a JSON string field into dst (trimmed); returns 1 if present */
@@ -929,8 +973,10 @@ static int catalog_parse(struct store *s)
     struct json *root, *apps, *a;
     int valid = 0, i;
 
-    if (!f)
+    if (!f) {
+        log_msg("catalog: cached catalog file is missing");
         return 0;
+    }
     while ((r = fread(buf + n, 1, sizeof(buf) - 1 - n, f)) > 0) {
         n += r;
         if (n >= sizeof(buf) - 1)
@@ -939,10 +985,13 @@ static int catalog_parse(struct store *s)
     fclose(f);
     buf[n] = '\0';
     root = json_parse(buf, n, NULL, 0);
-    if (!root)
+    if (!root) {
+        log_msg("catalog: JSON parse failed (%zu bytes)", n);
         return 0;
+    }
     apps = json_object(root, "apps");
     if (!apps || apps->type != JSON_ARRAY) {
+        log_msg("catalog: JSON has no apps array (%zu bytes)", n);
         json_free(root);
         return 0;
     }
@@ -966,8 +1015,12 @@ static int catalog_parse(struct store *s)
         json_str_field(a, "color", color, sizeof(color));
         json_str_field(a, "description", summary, sizeof(summary));
         json_str_field(a, "url", url, sizeof(url));
-        if (!id[0] || !name[0])
+        if (!id[0] || !name[0]) {
+            log_msg("catalog: entry %d has no id/name", i);
             continue;
+        }
+        if (!url[0])
+            log_msg("catalog: %s has no download URL", id);
         if (!glyph[0])
             snprintf(glyph, sizeof(glyph), "%c", name[0]);
         if (!color[0])
@@ -1007,6 +1060,7 @@ static int catalog_parse(struct store *s)
         valid++;
     }
     json_free(root);
+    log_msg("catalog: parsed %d valid app entries", valid);
     return valid;
 }
 
@@ -1020,6 +1074,7 @@ static int catalog_fetch_start(struct store *s)
     mkdir_p(STORE_TMP_DIR);
     unlink(STORE_CATALOG);
     snprintf(url, sizeof(url), "%s/apps.json", store_url());
+    log_msg("catalog: fetch %s", url);
     av[0] = "wget";
     av[1] = "-q";
     av[2] = "-T";
@@ -1030,6 +1085,7 @@ static int catalog_fetch_start(struct store *s)
     av[7] = NULL;
     pid = spawn_detached("/bin/wget", av);
     if (pid < 0) {
+        log_msg("catalog: could not start wget: %s", strerror(errno));
         s->cat_state = CAT_FAILED;
         s->cat_pid = -1;
         return -1;
@@ -1055,16 +1111,57 @@ static int catalog_tick(struct store *s)
         return 0;
     s->cat_pid = -1;
     ok = r > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    {
+        struct stat sb;
+        off_t sz = 0;
+
+        if (stat(STORE_CATALOG, &sb) == 0)
+            sz = sb.st_size;
+        log_msg("catalog: wget exit=%d size=%lld", ok ? 0 : WEXITSTATUS(st),
+                (long long)sz);
+        if (!ok && sz == 0) {
+            char prev[200];
+            FILE *f = fopen(STORE_CATALOG, "r");
+
+            if (f) {
+                size_t got = fread(prev, 1, sizeof(prev) - 1, f);
+
+                fclose(f);
+                prev[got] = '\0';
+                while (got && (prev[got - 1] == '\n' || prev[got - 1] == '\r'))
+                    prev[--got] = '\0';
+                if (got > 160)
+                    prev[157] = '.';
+                log_msg("catalog: empty/failed body: %.160s", prev);
+            }
+        }
+    }
     n = ok ? catalog_parse(s) : 0;
+    if (n <= 0) {
+        char prev[240];
+        FILE *f = fopen(STORE_CATALOG, "r");
+        size_t got;
+
+        prev[0] = '\0';
+        if (f) {
+            got = fread(prev, 1, sizeof(prev) - 1, f);
+            fclose(f);
+            prev[got] = '\0';
+            while (got && (prev[got - 1] == '\n' || prev[got - 1] == '\r'))
+                prev[--got] = '\0';
+        }
+        log_msg("catalog: body starts: %.200s", prev);
+    }
     if (n > 0) {
         s->cat_state = CAT_READY;
         s->status[0] = '\0';
+        log_msg("catalog: %d apps ready", n);
         store_sync_installed(s);
         clamp_sel(s);
     } else {
         s->cat_state = CAT_FAILED;
         snprintf(s->status, sizeof(s->status),
-                 "Couldn't load the App Store catalog. Press R to try again.");
+                 "Couldn't load the App Store catalog. Press R to retry, D for the log.");
     }
     unlink(STORE_CATALOG);
     return 1;
@@ -1086,6 +1183,7 @@ static int store_download_start(struct store *s, int app)
         snprintf(url, sizeof(url), "%s", e->url);
     else
         snprintf(url, sizeof(url), "%s/%s.omni", store_url(), a->id);
+    log_msg("download: %s -> %s", url, tmp);
     av[0] = "wget";
     av[1] = "-q";
     av[2] = "-T";
@@ -1125,6 +1223,7 @@ static int store_omx_install(struct store *s, int app)
     av[1] = "install";
     av[2] = tmp;
     av[3] = NULL;
+    log_msg("install: omx install %s", tmp);
     pid = spawn_detached("/usr/bin/omx", av);
     if (pid < 0)
         return -1;
@@ -1155,6 +1254,7 @@ static void spawn_app(struct omni_client_conn *conn, struct store *s, int app)
     pid_t pid;
 
     (void)conn;                 /* its fd is close-on-exec (see main) */
+    log_msg("open: %s (%s)", a->name, a->path[0] ? a->path : a->id);
     if (!a->system) {           /* an .omni package in the user's Apps folder */
         char p[PATH_MAX];
         pkg_path(a, p, sizeof(p));
@@ -1319,6 +1419,10 @@ static int install_tick(struct store *s)
         struct stat sb;
 
         dl_path(a, tmp, sizeof(tmp));
+        if (stat(tmp, &sb) == 0)
+            log_msg("download: wget exit=%d size=%lld",
+                    r > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                    (long long)sb.st_size);
         if (r < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0 ||
             stat(tmp, &sb) != 0 || sb.st_size < 12) {
             finish_busy(s);
@@ -1347,6 +1451,8 @@ static int install_tick(struct store *s)
 
         snprintf(name, sizeof(name), "%s", a->name);
         pkg_path(a, pp, sizeof(pp));
+        log_msg("install: omx exit=%d installed=%d",
+                r > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1, ok);
         if (ok) {
             s->installed[app] = 1;
             finish_busy(s);
@@ -1903,7 +2009,7 @@ static void draw_footer(struct omni_client_conn *c, struct store *s)
     } else if (s->cat_state == CAT_LOADING) {
         text = "Loading the App Store catalog...";
     } else if (s->cat_state == CAT_FAILED) {
-        text = "Couldn't load the App Store catalog. Press R to try again.";
+        text = "Couldn't load the App Store catalog. R retries, D opens the log.";
         strong = 1;
     } else if (s->detail >= 0) {
         text = "Esc goes back  -  Enter installs or opens  -  Delete removes  -  click Back";
@@ -1919,10 +2025,141 @@ static void draw_footer(struct omni_client_conn *c, struct store *s)
                       strong ? C_TEXT : C_DIM, text);
 }
 
+/* ------------------------------------------------------------------ */
+/* debug log viewer (press D)                                          */
+/* ------------------------------------------------------------------ */
+
+#define DEBUG_MAX_LINES 400
+#define DEBUG_LINE_MAX 220
+#define DEBUG_RAW_MAX (256 * 1024)
+
+static struct {
+    char lines[DEBUG_MAX_LINES][DEBUG_LINE_MAX];
+    int total;
+    int shown;
+} g_dbg;
+
+/* read the log, keeping the last DEBUG_MAX_LINES lines */
+static void debug_refresh(void)
+{
+    char path[512], raw[DEBUG_RAW_MAX];
+    size_t n = 0, r;
+    FILE *f;
+    char *p, *nl;
+    int total = 0, shown, first, i, len;
+
+    f = fopen(store_log_path(path, sizeof(path)), "r");
+    if (!f) {
+        g_dbg.total = g_dbg.shown = 0;
+        return;
+    }
+    while (n < sizeof(raw) - 1 && (r = fread(raw + n, 1, sizeof(raw) - 1 - n, f)) > 0)
+        n += r;
+    fclose(f);
+    raw[n] = '\0';
+
+    for (p = raw; (nl = strchr(p, '\n')) != NULL; p = nl + 1)
+        total++;
+    if (n > 0 && raw[n - 1] != '\n')
+        total++;
+    if (total == 0) {
+        g_dbg.total = g_dbg.shown = 0;
+        return;
+    }
+
+    g_dbg.total = total;
+    shown = total < DEBUG_MAX_LINES ? total : DEBUG_MAX_LINES;
+    g_dbg.shown = shown;
+    first = total - shown;
+    i = 0;
+    p = raw;
+    for (;;) {
+        nl = strchr(p, '\n');
+        len = nl ? (int)(nl - p) : (int)strlen(p);
+        if (i >= first) {
+            if (len >= DEBUG_LINE_MAX)
+                len = DEBUG_LINE_MAX - 1;
+            memcpy(g_dbg.lines[i - first], p, (size_t)len);
+            g_dbg.lines[i - first][len] = '\0';
+        }
+        i++;
+        if (!nl)
+            break;
+        p = nl + 1;
+        if (*p == '\0')
+            break;
+    }
+}
+
+static void draw_debug(struct omni_client_conn *c, struct store *s)
+{
+    char path[512], shown_path[512];
+    int x = 32, y = 96, w = WIN_W - 64, h = s->h - 160;
+    int rows, i, first, maxscroll;
+
+    debug_refresh();
+    store_log_path(path, sizeof(path));
+    snprintf(shown_path, sizeof(shown_path), "%s", path);
+
+    omni_client_fill(c, 0, 0, WIN_W, s->h, 0xeef2f8);
+    omni_client_rfill(c, 24, 16, WIN_W - 48, 62, 12, 0x1e293b);
+    omni_client_ftext(c, 46, 26, 600, OMNI_ALIGN_LEFT, 22, 1, 0xffffff, "Debug log");
+    omni_client_ftext(c, 46, 56, 760, OMNI_ALIGN_LEFT, 11, 0, 0xbfc7d8,
+                      "Every App Store action is appended to this log.");
+    omni_client_ftext(c, WIN_W - 24 - 520, 32, 500, OMNI_ALIGN_RIGHT, 11, 0,
+                      0xbfc7d8, shown_path);
+
+    omni_client_rfill(c, x, y, w, h, 10, 0xffffff);
+    omni_client_fill(c, x, y, w, 1, 0xe2e8f0);
+
+    rows = (h - 76) / 18;
+    if (rows > DEBUG_MAX_LINES)
+        rows = DEBUG_MAX_LINES;
+    if (rows < 1)
+        rows = 1;
+    maxscroll = g_dbg.shown > rows ? g_dbg.shown - rows : 0;
+    if (s->dbg_scroll > maxscroll)
+        s->dbg_scroll = maxscroll;
+    if (s->dbg_scroll < 0)
+        s->dbg_scroll = 0;
+    first = g_dbg.shown - s->dbg_scroll - rows;
+    if (first < 0)
+        first = 0;
+
+    if (g_dbg.shown == 0)
+        omni_client_ftext(c, x + 20, y + 24, w - 120, OMNI_ALIGN_LEFT, 13, 0,
+                          0x64748b,
+                          "The log is empty. Open the App Store and try again.");
+    else
+        for (i = 0; i < rows && first + i < g_dbg.shown; i++)
+            omni_client_ftext(c, x + 20, y + 18 + i * 18, w - 120,
+                              OMNI_ALIGN_LEFT, 11, 0, 0x0f172a,
+                              g_dbg.lines[first + i]);
+
+    if (g_dbg.shown > rows) {
+        int track_y = y + 18, track_h = (rows - 1) * 18 + 18, th, ty;
+
+        th = track_h * rows / g_dbg.shown;
+        if (th < 24)
+            th = 24;
+        ty = track_y + (track_h - th) * s->dbg_scroll / maxscroll;
+        omni_client_rfill(c, x + w - 16, track_y, 6, track_h, 3, 0xe8edf5);
+        omni_client_rfill(c, x + w - 16, ty, 6, th, 3, 0x94a3b8);
+    }
+    omni_client_ftext(c, x + 20, y + h - 34, w - 40, OMNI_ALIGN_LEFT, 11, 0,
+                      0x64748b,
+                      "Wheel or Up/Down and PgUp/PgDn scroll  -  Esc closes");
+}
+
 static void store_draw(struct omni_client_conn *c, struct store *s)
 {
     int ids[STORE_MAX_APPS], n, mode, rows, cols;
     char title[160], meta[64];
+
+    if (s->dbg_open) {
+        draw_debug(c, s);
+        return;
+    }
 
     if (s->detail >= s->n_apps)
         s->detail = -1;
@@ -2125,6 +2362,28 @@ static int on_key(struct omni_client_conn *conn, struct store *s,
         return 0;
     }
 
+    if ((ch == 'd' || ch == 'D' || ch == 0x04) && !s->search_focus) {
+        s->dbg_open = !s->dbg_open;
+        if (s->dbg_open)
+            s->dbg_scroll = 0;
+        return 0;
+    }
+    if (s->dbg_open) {
+        if (key == K_ESC) {
+            s->dbg_open = 0;
+            return 0;
+        }
+        if (key == K_UP && s->dbg_scroll > 0)
+            s->dbg_scroll--;
+        else if (key == K_DOWN)
+            s->dbg_scroll++;
+        else if (key == K_PGUP)
+            s->dbg_scroll -= 10;
+        else if (key == K_PGDN)
+            s->dbg_scroll += 10;
+        return 0;
+    }
+
     if (s->detail >= 0) {                   /* detail page */
         int app = s->detail;
         switch (key) {
@@ -2267,6 +2526,7 @@ int main(void)
     catalog_scan_local_pkgs(s);                 /* then sideloaded .omni apps */
     store_sync_installed(s);
     clamp_sel(s);
+    log_msg("store: start, url=%s", store_url());
     (void)catalog_fetch_start(s);               /* catalog.txt from GitHub    */
     store_draw(&conn, s);
 
@@ -2310,9 +2570,12 @@ int main(void)
                     s->ptr_x = e.x;
                     s->ptr_y = e.y;
                     s->ptr_in = 1;
-                    if ((e.key == 4 || e.key == 5) && s->detail < 0 &&
-                        e.x >= SIDE_W && e.x < WIN_W && e.y >= TOP_H &&
-                        e.y < s->h - FOOT_H) {
+                    if (s->dbg_open && (e.key == 4 || e.key == 5)) {
+                        s->dbg_scroll += (e.key == 4 ? -3 : 3);
+                        changed = 1;
+                    } else if ((e.key == 4 || e.key == 5) && s->detail < 0 &&
+                               e.x >= SIDE_W && e.x < WIN_W && e.y >= TOP_H &&
+                               e.y < s->h - FOOT_H) {
                         scroll_rows(s, e.key == 4 ? -1 : 1);
                         changed = 1;
                     }

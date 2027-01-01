@@ -13,6 +13,7 @@
  *   Notifications    update banners and the taskbar's update tray icon
  *   OmniOS Update    check / download / restart, pause, automatic updates,
  *                    history
+ *   Reset            delete a disk and reinstall OmniOS (factory reset)
  *
  * Changes are saved to the settings file at once; the desktop applies them
  * within a second. Mouse: click anything. Keyboard: Up/Down change page,
@@ -33,6 +34,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/reboot.h>
+#include <sys/wait.h>
 
 #include "../gui/account.h"
 #include "../gui/catalog.h"
@@ -69,19 +73,20 @@ enum { K_ESC = 1, K_BACKSPACE = 14, K_TAB = 15, K_ENTER = 28, K_SPACE = 57,
        K_KPENTER = 96, K_UP = 103, K_LEFT = 105, K_RIGHT = 106, K_DOWN = 108 };
 
 enum { PG_SYSTEM, PG_NETWORK, PG_PERSONAL, PG_APPS, PG_ACCOUNTS, PG_TIME,
-       PG_NOTIFY, PG_UPDATE, PG_COUNT };
+       PG_NOTIFY, PG_UPDATE, PG_RESET, PG_COUNT };
 static const struct { const char *name; char icon; } g_pages[PG_COUNT] = {
     { "System", 'm' }, { "Network & internet", 'w' }, { "Personalization", 'p' },
     { "Apps", 'a' }, { "Accounts", 'u' }, { "Time & language", 't' },
-    { "Notifications", 'U' }, { "OmniOS Update", 'U' },
+    { "Notifications", 'U' }, { "OmniOS Update", 'U' }, { "Reset", 'R' },
 };
 
 /* clickable zones, rebuilt on every redraw */
-enum { Z_NAV, Z_WALL, Z_ACCENT, Z_TOGGLE, Z_ZPREV, Z_ZNEXT, Z_BUTTON, Z_FIELD, Z_ALIGN };
+enum { Z_NAV, Z_WALL, Z_ACCENT, Z_TOGGLE, Z_ZPREV, Z_ZNEXT, Z_BUTTON, Z_FIELD, Z_ALIGN, Z_DISK };
 enum { T_CLOCK24, T_AUTOUPD, T_SIGNIN, T_DESKICONS, T_TRANSP,
        T_CLOCKSEC, T_TASKDATE, T_NOTIF, T_TRAYUPD, T_IDLELOCK };
 enum { B_STORE, B_PW_OPEN, B_PW_SAVE, B_PW_CANCEL, B_UPD_CHECK, B_UPD_INSTALL,
-       B_UPD_RESTART, B_UPD_PAUSE, B_UPD_RESUME };
+       B_UPD_RESTART, B_UPD_PAUSE, B_UPD_RESUME, B_RESET_CANCEL, B_RESET_ERASE,
+       B_RESET_REBOOT };
 
 struct zone { int x, y, w, h, kind, arg; };
 
@@ -98,6 +103,18 @@ struct app {
     char pw_msg[96];
     /* OmniOS Update */
     struct omni_update_status us;
+    /* Reset: erase a disk and reinstall OmniOS */
+    int reset_disk;             /* index into the disk list, -1 = none      */
+    int reset_confirm;          /* the ERASE confirmation is shown           */
+    int reset_running;          /* omnios-install --auto is running           */
+    int reset_ok;               /* the last reinstall finished successfully    */
+    int reset_rc;               /* -1 running/unknown, 0 ok, else exit status */
+    long long reset_t0;
+    pid_t reset_pid;
+    char reset_type[24];        /* the typed confirmation                    */
+    char reset_status[160];
+    char reset_lines[6][160];
+    int reset_nlines;
 };
 
 static struct app g_a;
@@ -918,6 +935,363 @@ static void page_update(struct app *a)
 }
 
 /* ------------------------------------------------------------------ */
+/* Reset: delete a disk and reinstall OmniOS                          */
+/* ------------------------------------------------------------------ */
+
+struct reset_disk {
+    char dev[64];
+    char model[96];
+    unsigned long long bytes;
+};
+
+static int reset_read_text(const char *path, char *out, size_t n)
+{
+    FILE *f = fopen(path, "r");
+
+    out[0] = '\0';
+    if (!f)
+        return -1;
+    if (!fgets(out, (int)n, f)) {
+        fclose(f);
+        out[0] = '\0';
+        return -1;
+    }
+    fclose(f);
+    out[strcspn(out, "\r\n")] = '\0';
+    return 0;
+}
+
+/* is this device (or one of its partitions) a live-ISO disk? */
+static int reset_is_iso_dev(const char *dev)
+{
+    char buf[2048];
+    int fd;
+    ssize_t r;
+
+    fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    r = pread(fd, buf, sizeof(buf), 16 * 2048);
+    close(fd);
+    return r == (ssize_t)sizeof(buf) && memcmp(buf + 1, "CD001", 5) == 0 &&
+           memcmp(buf + 40, "OMNIOS", 6) == 0;
+}
+
+static int reset_is_live_iso(const char *name)
+{
+    char dev[160], path[256];
+    DIR *d;
+    struct dirent *de;
+
+    snprintf(dev, sizeof(dev), "/dev/%s", name);
+    if (reset_is_iso_dev(dev))
+        return 1;
+    snprintf(path, sizeof(path), "/sys/block/%s", name);
+    d = opendir(path);
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, name, strlen(name)) != 0 ||
+            de->d_name[0] == '.')
+            continue;
+        snprintf(dev, sizeof(dev), "/dev/%s", de->d_name);
+        if (reset_is_iso_dev(dev)) {
+            closedir(d);
+            return 1;
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+/* list installable disks, skipping the live ISO so it can't be wiped */
+static int reset_disk_list(struct reset_disk *out, int max)
+{
+    DIR *d = opendir("/sys/block");
+    struct dirent *de;
+    int n = 0;
+
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL && n < max) {
+        const char *name = de->d_name;
+        char path[256], buf[128];
+        unsigned long long size;
+
+        if (name[0] == '.' || strncmp(name, "loop", 4) == 0 ||
+            strncmp(name, "ram", 3) == 0 || strncmp(name, "sr", 2) == 0 ||
+            strncmp(name, "zram", 4) == 0 || strncmp(name, "dm-", 3) == 0 ||
+            strncmp(name, "md", 2) == 0 || strncmp(name, "nbd", 3) == 0)
+            continue;
+        if (reset_is_live_iso(name))
+            continue;
+        snprintf(path, sizeof(path), "/sys/block/%s/removable", name);
+        if (reset_read_text(path, buf, sizeof(buf)) == 0 && buf[0] == '1')
+            continue;
+        snprintf(path, sizeof(path), "/sys/block/%s/size", name);
+        if (reset_read_text(path, buf, sizeof(buf)) != 0)
+            continue;
+        size = strtoull(buf, NULL, 10);
+        if (size < 256 * 1024)              /* at least 128 MB */
+            continue;
+        snprintf(out[n].dev, sizeof(out[n].dev), "/dev/%s", name);
+        out[n].bytes = size * 512ULL;
+        snprintf(path, sizeof(path), "/sys/block/%s/device/model", name);
+        if (reset_read_text(path, out[n].model, sizeof(out[n].model)) != 0)
+            snprintf(out[n].model, sizeof(out[n].model), "Disk");
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+/* copy the tail of the installer's log into reset_lines */
+static void reset_read_tail(struct app *a)
+{
+    FILE *f = fopen("/tmp/omnios-reset.log", "r");
+    char buf[2048], *p, *nl;
+    size_t n = 0, r, start;
+    int line = 0;
+
+    a->reset_nlines = 0;
+    if (!f) {
+        snprintf(a->reset_lines[0], sizeof(a->reset_lines[0]),
+                 "no installer log (expected /tmp/omnios-reset.log)");
+        a->reset_nlines = 1;
+        return;
+    }
+    while (n < sizeof(buf) - 1 && (r = fread(buf + n, 1, sizeof(buf) - 1 - n, f)) > 0)
+        n += r;
+    fclose(f);
+    buf[n] = '\0';
+    if (n == 0) {
+        snprintf(a->reset_lines[0], sizeof(a->reset_lines[0]),
+                 "the installer wrote no output");
+        a->reset_nlines = 1;
+        return;
+    }
+    start = n > 1200 ? n - 1200 : 0;
+    memmove(buf, buf + start, n - start);
+    buf[n - start] = '\0';
+    p = buf;
+    for (;;) {
+        size_t len;
+
+        nl = strchr(p, '\n');
+        len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= sizeof(a->reset_lines[0]))
+            len = sizeof(a->reset_lines[0]) - 1;
+        if (line < 6) {
+            memcpy(a->reset_lines[line], p, len);
+            a->reset_lines[line][len] = '\0';
+            a->reset_nlines++;
+        }
+        line++;
+        if (!nl)
+            break;
+        p = nl + 1;
+    }
+    if (a->reset_nlines == 0) {
+        snprintf(a->reset_lines[0], sizeof(a->reset_lines[0]),
+                 "the installer wrote no output");
+        a->reset_nlines = 1;
+    }
+}
+
+static void reset_reap(struct app *a)
+{
+    int st;
+    pid_t r;
+
+    if (!a->reset_running || a->reset_pid <= 0)
+        return;
+    r = waitpid(a->reset_pid, &st, WNOHANG);
+    if (r <= 0)
+        return;
+    a->reset_pid = -1;
+    a->reset_running = 0;
+    a->reset_rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    if (a->reset_rc == 0) {
+        a->reset_ok = 1;
+        snprintf(a->reset_status, sizeof(a->reset_status),
+                 "Install finished. Restart to boot OmniOS.");
+    } else {
+        a->reset_ok = 0;
+        reset_read_tail(a);
+        snprintf(a->reset_status, sizeof(a->reset_status),
+                 "Reinstall failed (exit %d).", a->reset_rc);
+    }
+}
+
+static void reset_start(struct app *a)
+{
+    struct reset_disk disks[16];
+    int n = reset_disk_list(disks, 16);
+    char dev[64], log[64];
+    pid_t pid;
+
+    if (a->reset_disk < 0 || a->reset_disk >= n)
+        return;
+    snprintf(dev, sizeof(dev), "%s", disks[a->reset_disk].dev);
+    snprintf(log, sizeof(log), "/tmp/omnios-reset.log");
+    pid = fork();
+    if (pid < 0)
+        return;
+    if (pid == 0) {
+        int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+        setsid();
+        signal(SIGCHLD, SIG_DFL);
+        if (fd >= 0) {
+            dup2(fd, 1);
+            dup2(fd, 2);
+            if (fd > 2)
+                close(fd);
+        }
+        execl("/usr/bin/omnios-install", "omnios-install", "--auto",
+              "--reboot", dev, (char *)NULL);
+        _exit(127);
+    }
+    a->reset_pid = pid;
+    a->reset_running = 1;
+    a->reset_ok = 0;
+    a->reset_rc = -1;
+    a->reset_t0 = (long long)time(NULL);
+    a->reset_nlines = 0;
+    a->reset_type[0] = '\0';
+    a->reset_confirm = 0;
+    a->reset_status[0] = '\0';
+}
+
+static void page_reset(struct app *a)
+{
+    struct omni_client_conn *c = &a->c;
+    struct reset_disk disks[5];
+    int n = reset_disk_list(disks, 5);
+    int y = 62, cw = card_w(a), rows, i;
+    char s[160];
+
+    if (a->reset_disk < 0 || a->reset_disk >= n)
+        a->reset_disk = n > 0 ? 0 : -1;
+    rows = n > 5 ? 5 : n;
+    if (a->reset_disk >= rows)
+        a->reset_disk = rows > 0 ? rows - 1 : -1;
+
+    /* what this does, in the plainest possible terms */
+    card(a, y, 104);
+    omni_client_icon(c, CARD_X + 18, y + 16, 48, 0xdc2626, '!');
+    omni_client_text2(c, CARD_X + 84, y + 18, C_INK, "Delete disk and reinstall");
+    omni_client_textt(c, CARD_X + 84, y + 52, C_ERR,
+                     "This factory reset wipes the whole disk and every file on it.");
+    omni_client_textt(c, CARD_X + 84, y + 70, C_DIM,
+                     "Other operating systems are erased too, and OmniOS is then");
+    omni_client_textt(c, CARD_X + 84, y + 88, C_DIM,
+                     "installed from this live image. This cannot be undone.");
+    y += 114;
+
+    /* the disk list; the live ISO is never offered */
+    card(a, y, 34 + rows * 40);
+    omni_client_textt(c, CARD_X + 18, y + 10, C_INK, "Disk to erase");
+    if (n == 0) {
+        omni_client_textt(c, CARD_X + 18, y + 40, C_DIM,
+                          "No disk was found. Connect a disk and try again.");
+    } else {
+        for (i = 0; i < rows; i++) {
+            int ry = y + 38 + i * 40;
+            int sel = i == a->reset_disk;
+
+            omni_client_rfill(c, CARD_X + 12, ry, cw - 24, 36, 6,
+                              sel ? 0xfef2f2 : C_CARD);
+            omni_client_rfill(c, CARD_X + 12, ry, cw - 24, 36, 6,
+                              sel ? 0xfecaca : 0xe2e5ea);
+            omni_client_rfill(c, CARD_X + 13, ry + 1, cw - 26, 34, 5,
+                              sel ? 0xfef2f2 : C_CARD);
+            omni_client_icon(c, CARD_X + 24, ry + 8, 20, 0x64748b, 'd');
+            omni_client_textt(c, CARD_X + 54, ry + 6, C_INK, disks[i].dev);
+            snprintf(s, sizeof(s), "%.60s  -  %llu GB", disks[i].model,
+                     disks[i].bytes / 1000000000ULL);
+            omni_client_textt(c, CARD_X + 54, ry + 22, C_DIM, s);
+            add_zone(a, CARD_X + 12, ry, cw - 24, 36, Z_DISK, i);
+        }
+        if (n > 5) {
+            snprintf(s, sizeof(s), "showing %d of %d", rows, n);
+            omni_client_textt_box(c, CARD_X + cw - 18 - 170, y + 10, 170,
+                                  OMNI_ALIGN_RIGHT, C_DIM, s);
+        }
+    }
+    y += 34 + rows * 40 + 12;
+
+    if (a->reset_running) {
+        int el = (int)(time(NULL) - a->reset_t0);
+        int bar = (el % 40) * (cw - 40) / 40;
+
+        if (bar < 8)
+            bar = 8;
+        if (bar > cw - 40)
+            bar = cw - 40;
+        card(a, y, 150);
+        omni_client_icon(c, CARD_X + 18, y + 18, 56, 0x2563eb, '.');
+        omni_client_text2(c, CARD_X + 92, y + 22, C_INK, "Reinstall OmniOS");
+        omni_client_textt(c, CARD_X + 92, y + 58, C_DIM,
+                         "Erasing the disk and writing the system.");
+        omni_client_textt(c, CARD_X + 92, y + 80, C_INK,
+                         "Do not turn off the power or restart the computer.");
+        if (a->reset_disk >= 0 && a->reset_disk < rows)
+            omni_client_textt(c, CARD_X + 92, y + 100, C_DIM, disks[a->reset_disk].dev);
+        omni_client_rfill(c, CARD_X + 20, y + 120, cw - 40, 12, 6, 0xe2e8f0);
+        omni_client_rfill(c, CARD_X + 20, y + 120, bar, 12, 6, 0x2563eb);
+        snprintf(s, sizeof(s), "Installing... %d s elapsed", el);
+        omni_client_textt(c, CARD_X + 20, y + 138, C_DIM, s);
+        y += 162;
+    } else if (a->reset_rc >= 0) {
+        int ok = a->reset_ok;
+
+        card(a, y, ok ? 150 : 220);
+        omni_client_icon(c, CARD_X + 18, y + 18, 56, ok ? 0x15803d : 0xdc2626,
+                         ok ? '+' : '!');
+        omni_client_text2(c, CARD_X + 92, y + 20, C_INK,
+                         ok ? "Reinstall finished" : "Reinstall failed");
+        if (ok) {
+            omni_client_textt(c, CARD_X + 92, y + 62, C_DIM,
+                             "OmniOS was written to the disk. Restart to boot it.");
+            button(a, CARD_X + 92, y + 96, 190, "Restart now", 1, B_RESET_REBOOT);
+        } else {
+            int show;
+
+            omni_client_textt(c, CARD_X + 92, y + 50, C_ERR, a->reset_status);
+            show = a->reset_nlines < 4 ? a->reset_nlines : 4;
+            for (i = 0; i < show; i++)
+                omni_client_textt(c, CARD_X + 92, y + 74 + i * 18, C_DIM,
+                                 a->reset_lines[i]);
+            button(a, CARD_X + 92, y + 158, 190, "Try again", 1, B_RESET_ERASE);
+        }
+        y += ok ? 162 : 232;
+    } else if (a->reset_confirm) {
+        card(a, y, 200);
+        omni_client_icon(c, CARD_X + 18, y + 16, 48, 0xdc2626, '!');
+        omni_client_text2(c, CARD_X + 84, y + 18, C_ERR, "Type ERASE to confirm");
+        omni_client_textt(c, CARD_X + 84, y + 54, C_DIM,
+                         "This erases the disk for real. There is no undo.");
+        omni_client_rfill(c, CARD_X + 84, y + 80, 420, 36, 6,
+                          a->reset_type[0] ? 0xffffff : 0xf1f5f9);
+        omni_client_textt(c, CARD_X + 96, y + 90, C_INK,
+                         a->reset_type[0] ? a->reset_type : "ERASE");
+        button(a, CARD_X + 18, y + 136, 150, "Cancel", 0, B_RESET_CANCEL);
+        button(a, CARD_X + 176, y + 136, 280, "Erase disk and reinstall",
+               strcmp(a->reset_type, "ERASE") == 0, B_RESET_ERASE);
+        omni_client_textt(c, CARD_X + 84, y + 178, C_ERR,
+                         "Type ERASE in all capitals, then choose Erase disk and reinstall.");
+        y += 212;
+    } else {
+        button(a, CARD_X + 18, y + 4, 360, "Delete disk and reinstall", 1,
+               B_RESET_ERASE);
+        omni_client_textt(c, CARD_X + 392, y + 16, C_DIM,
+                         "This erases the whole disk, not just settings.");
+        y += 60;
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* drawing                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -957,6 +1331,7 @@ static void draw(struct app *a)
     case PG_TIME:     page_time(a); break;
     case PG_NOTIFY:   page_notify(a); break;
     case PG_UPDATE:   page_update(a); break;
+    case PG_RESET:    page_reset(a); break;
     default: break;
     }
     if (a->focus >= a->nz)
@@ -1061,6 +1436,10 @@ static void activate(struct app *a, const struct zone *z, int dir)
         a->set.taskbar_left = dir ? (dir < 0) : (z->arg == 0);
         save(a);
         break;
+    case Z_DISK:
+        a->reset_disk = z->arg;
+        a->reset_status[0] = '\0';
+        break;
     case Z_ZPREV: case Z_ZNEXT:
         a->set.zone = (a->set.zone + (dir ? dir : (z->kind == Z_ZNEXT ? 1 : -1)) +
                        omni_zones_n) % omni_zones_n;
@@ -1117,6 +1496,27 @@ static void activate(struct app *a, const struct zone *z, int dir)
             spawn(updater(), "check");
             a->us.state = UPD_CHECKING;
             break;
+        case B_RESET_CANCEL:
+            a->reset_confirm = 0;
+            a->reset_type[0] = '\0';
+            a->reset_status[0] = '\0';
+            break;
+        case B_RESET_ERASE:
+            if (!a->reset_confirm) {
+                a->reset_confirm = 1;
+                a->reset_type[0] = '\0';
+                a->reset_status[0] = '\0';
+            } else if (strcmp(a->reset_type, "ERASE") == 0) {
+                reset_start(a);
+            } else {
+                snprintf(a->reset_status, sizeof(a->reset_status),
+                         "Type ERASE in all capitals first.");
+            }
+            break;
+        case B_RESET_REBOOT:
+            sync();
+            reboot(RB_AUTOBOOT);
+            break;
         default: break;
         }
         break;
@@ -1140,6 +1540,39 @@ static int on_key(struct app *a, int key, char ch)
 {
     const struct zone *fz = (a->focus >= 0 && a->focus < a->nz) ? &a->z[a->focus] : NULL;
 
+    if (a->reset_running)
+        return 0;                   /* the reinstall owns the screen */
+    if (a->reset_confirm) {
+        if (key == K_ESC) {
+            a->reset_confirm = 0;
+            a->reset_type[0] = '\0';
+            return 0;
+        }
+        if (key == K_BACKSPACE) {
+            size_t n = strlen(a->reset_type);
+
+            if (n)
+                a->reset_type[n - 1] = '\0';
+            return 0;
+        }
+        if (key == K_ENTER || key == K_KPENTER) {
+            if (strcmp(a->reset_type, "ERASE") == 0)
+                reset_start(a);
+            else
+                snprintf(a->reset_status, sizeof(a->reset_status),
+                         "Type ERASE in all capitals first.");
+            return 0;
+        }
+        if (ch >= 32 && ch < 127 && key != K_TAB &&
+            strlen(a->reset_type) < sizeof(a->reset_type) - 1) {
+            size_t n = strlen(a->reset_type);
+
+            a->reset_type[n] = ch;
+            a->reset_type[n + 1] = '\0';
+            return 0;
+        }
+        return 0;
+    }
     if (a->pw_open && a->pw_field >= 0 && (!fz || fz->kind == Z_FIELD || fz->kind == Z_NAV ||
                                            a->focus < 0)) {
         char *f = a->pw[a->pw_field];
@@ -1210,6 +1643,9 @@ int main(int argc, char **argv)
     memset(a, 0, sizeof(*a));
     a->focus = -1;
     a->pw_field = -1;
+    a->reset_disk = 0;
+    a->reset_rc = -1;
+    a->reset_pid = -1;
     omni_settings_load(&a->set);
     omni_settings_apply_tz(&a->set);
     if (argc > 1) {                             /* "omnios-settings update" etc. */
@@ -1238,14 +1674,21 @@ int main(int argc, char **argv)
         struct omni_client_event e;
         struct pollfd pf = { a->c.fd, POLLIN, 0 };
         int timeout = (a->page == PG_TIME || a->page == PG_UPDATE ||
-                       a->page == PG_NETWORK) ? 1000 : -1;
+                       a->page == PG_NETWORK || a->page == PG_RESET)
+                      ? 1000
+                      : -1;
         int r, changed = 0;
 
         r = poll(&pf, 1, timeout);
         if (r < 0)
             continue;                           /* interrupted */
         if (r == 0) {                           /* tick: clock / update status */
-            if (a->page == PG_UPDATE) {
+            if (a->page == PG_RESET) {
+                if (a->reset_running) {
+                    reset_reap(a);
+                    changed = 1;
+                }
+            } else if (a->page == PG_UPDATE) {
                 struct omni_update_status old = a->us;
                 omni_update_read(&a->us);
                 changed = memcmp(&old, &a->us, sizeof(old)) != 0;
@@ -1272,6 +1715,8 @@ int main(int argc, char **argv)
             if (r < 0)
                 quit = 1;                       /* the desktop went away */
         }
+        if (a->page == PG_RESET)
+            reset_reap(a);
         if (changed && !quit)
             draw(a);
     }
