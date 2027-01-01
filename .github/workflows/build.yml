@@ -17,7 +17,7 @@ on:
   repository_dispatch:
     types: [build]
   push:
-    branches: [main, master]
+    branches: [main, master, dev]
     paths-ignore:
       - '**.md'
       - '.github/workflows/release.yml'
