@@ -18,6 +18,8 @@
  *            source                                          (first, once)
  *     ICON   the app's picture: 48 x 48 pixels, R G B A bytes  (optional)
  *     CODE   the program: OmniScript bytecode ("OMS1...")        (once)
+ *     SRC    source in another language (Python, Ruby, Perl, shell): the
+ *            bytes are run through that language's interpreter        (once)
  *     BIN    a native program: a static ELF executable; comes instead
  *            of CODE for the App Store's native apps. omx checks the
  *            seal and runs it from /run/omni-apps/<sha256>.bin, with
@@ -54,6 +56,7 @@ enum { OMNI_PERM_FILES = 1, OMNI_PERM_NETWORK = 2, OMNI_PERM_SYSTEM = 4 };
 struct omni_pkg_info {
     char name[96], version[32], author[96], description[160];
     char icon[8], color[16], glass[16], category[32], source[128];
+    char language[32];          /* "omniscript" (default), "python", ...  */
     int  perms;                 /* OMNI_PERM_*                            */
     uint32_t rgb;               /* the icon colour, 0 = none given        */
     char glyph;                 /* the icon glyph (first letter if none)  */

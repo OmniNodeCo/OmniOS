@@ -210,6 +210,8 @@ static void manifest_from_source(const char *src, const char *file, struct manif
                     snprintf(m->description, sizeof(m->description), "%s", val);
                 else if (!strcasecmp(key, "category"))
                     snprintf(m->category, sizeof(m->category), "%s", val);
+                else if (!strcasecmp(key, "language") || !strcasecmp(key, "lang"))
+                    snprintf(m->language, sizeof(m->language), "%s", val);
                 else if (!strcasecmp(key, "glass")) {
                     snprintf(m->glass, sizeof(m->glass), "%s",
                              strcasestr(val, "dark") ? "dark"
@@ -238,9 +240,13 @@ static void manifest_text(const struct manifest *m, char *out, size_t n)
         if (m->perms & k)
             snprintf(perms + strlen(perms), sizeof(perms) - strlen(perms), "%s%s",
                      perms[0] ? "," : "", perm_name(k));
-    snprintf(out, n, "name=%s\nicon=%s\ncolor=%s\nversion=%s\nauthor=%s\npermissions=%s\n"
-             "source=%s\ndescription=%s\nglass=%s\ncategory=%s\n", m->name, m->icon, m->color,
-             m->version, m->author, perms, m->source, m->description, m->glass, m->category);
+    {
+        const char *lang = m->language[0] ? m->language : "omniscript";
+        snprintf(out, n, "name=%s\nicon=%s\ncolor=%s\nversion=%s\nauthor=%s\npermissions=%s\n"
+                 "source=%s\ndescription=%s\nglass=%s\ncategory=%s\nlanguage=%s\n",
+                 m->name, m->icon, m->color, m->version, m->author, perms, m->source,
+                 m->description, m->glass, m->category, lang);
+    }
 }
 
 static void manifest_parse(const char *t, size_t n, struct manifest *m)
@@ -301,7 +307,9 @@ static int omx_parse(const unsigned char *b, size_t n, struct manifest *m,
 /* an .omni app in memory: checks magic, the chunks and the seal */
 static int omni_parse(const unsigned char *b, size_t n, struct manifest *m,
                       const unsigned char **code, size_t *ncode,
-                      const unsigned char **bin, size_t *nbin, char *why, size_t wn)
+                      const unsigned char **bin, size_t *nbin,
+                      const unsigned char **src, size_t *nsrc,
+                      char *why, size_t wn)
 {
     const unsigned char *d;
     uint32_t len;
@@ -347,6 +355,10 @@ static int omni_parse(const unsigned char *b, size_t n, struct manifest *m,
         *bin = NULL;
     if (nbin)
         *nbin = 0;
+    if (src)
+        *src = NULL;
+    if (nsrc)
+        *nsrc = 0;
     if (omni_pkg_chunk(b, n, "CODE", 0, &d, &len) == 0) {
         *code = d;
         *ncode = len;
@@ -355,6 +367,11 @@ static int omni_parse(const unsigned char *b, size_t n, struct manifest *m,
     if (bin && omni_pkg_chunk(b, n, "BIN", 0, &d, &len) == 0) {
         *bin = d;
         *nbin = len;
+        return 0;
+    }
+    if (src && omni_pkg_chunk(b, n, "SRC", 0, &d, &len) == 0) {
+        *src = d;
+        *nsrc = len;
         return 0;
     }
     snprintf(why, wn, "it has no program in it");
@@ -1473,7 +1490,7 @@ static int load_program(struct oms_vm *vm, const char *path)
         const unsigned char *code, *bin;
         size_t ncode, nbin;
         if (omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, &bin, &nbin,
-                       err, sizeof(err)) < 0) {
+                       NULL, NULL, err, sizeof(err)) < 0) {
             fail("OmniOS won't run %s: %s.", path, err);
             free(b);
             return -1;
@@ -1538,16 +1555,61 @@ static int cmd_run(const char *path, int argc, char **argv)
         size_t n;
         char *b = slurp(path, &n), err[700];
         if (b && omni_pkg_is(b, n)) {
-            const unsigned char *code, *bin = NULL;
-            size_t ncode, nbin = 0;
+            const unsigned char *code, *bin = NULL, *src = NULL;
+            size_t ncode, nbin = 0, nsrc = 0;
             if (omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, &bin, &nbin,
-                           err, sizeof(err)) < 0) {
+                           &src, &nsrc, err, sizeof(err)) < 0) {
                 fail("OmniOS won't run %s: %s.", path, err);
                 free(b);
                 return 1;
             }
             if (bin)
                 return exec_native(path, (unsigned char *)b, bin, nbin, argc, argv);
+            if (src && nsrc > 0) {
+                const char *lang = g_man.language[0] ? g_man.language : "python";
+                const char *interp = NULL;
+                char tmp[256];
+                FILE *f;
+                int i;
+                if (!strcasecmp(lang, "python") || !strcasecmp(lang, "python3"))
+                    interp = "/usr/bin/python3";
+                else if (!strcasecmp(lang, "ruby"))
+                    interp = "/usr/bin/ruby";
+                else if (!strcasecmp(lang, "perl"))
+                    interp = "/usr/bin/perl";
+                else if (!strcasecmp(lang, "shell") || !strcasecmp(lang, "sh") ||
+                         !strcasecmp(lang, "bash"))
+                    interp = "/bin/sh";
+                if (!interp || access(interp, X_OK) != 0) {
+                    fprintf(stderr, "omni: no interpreter for language '%s' (%s)\n",
+                            lang, interp ? interp : "unknown");
+                    free(b);
+                    return 1;
+                }
+                snprintf(tmp, sizeof(tmp), "/tmp/omni-src-%d", (int)getpid());
+                f = fopen(tmp, "wb");
+                if (!f || fwrite(src, 1, nsrc, f) != nsrc) {
+                    if (f) fclose(f);
+                    unlink(tmp);
+                    fail("can't extract %s", path);
+                    free(b);
+                    return 1;
+                }
+                fclose(f);
+                chmod(tmp, 0755);
+                {
+                    char **av = calloc((size_t)argc + 2, sizeof(char *));
+                    av[0] = (char *)tmp;
+                    for (i = 1; i < argc; i++)
+                        av[i] = argv[i];
+                    av[argc] = NULL;
+                    execv(interp, av);
+                    fail("can't run %s: %s", interp, strerror(errno));
+                }
+                unlink(tmp);
+                free(b);
+                return 1;
+            }
         }
         free(b);
     }
@@ -1871,7 +1933,7 @@ static int cmd_install(const char *path);
 
 /* build src into out_path (NULL: src with .omni); install: then put it
  * in Start (OmniOS Code's Build does) */
-static int cmd_build(const char *src, const char *out_path, int install)
+static int cmd_build(const char *src, const char *out_path, const char *lang_opt, int install)
 {
     char out[PATH_MAX], err[700], mtext[2048], dir[PATH_MAX];
     struct oms_vm *vm = oms_new();
@@ -1887,11 +1949,29 @@ static int cmd_build(const char *src, const char *out_path, int install)
         return 1;
     }
     manifest_from_source(b, src, &g_man);
-    if (oms_compile(vm, b, src, err, sizeof(err)) < 0) {
-        fprintf(stderr, "%s\n", err);
-        return 1;
+    if (lang_opt && *lang_opt)
+        snprintf(g_man.language, sizeof(g_man.language), "%s", lang_opt);
+    else if (!g_man.language[0]) {
+        const char *dot = strrchr(src, '.');
+        if (dot) {
+            if (!strcasecmp(dot, ".py")) snprintf(g_man.language, sizeof(g_man.language), "python");
+            else if (!strcasecmp(dot, ".rb")) snprintf(g_man.language, sizeof(g_man.language), "ruby");
+            else if (!strcasecmp(dot, ".pl")) snprintf(g_man.language, sizeof(g_man.language), "perl");
+            else if (!strcasecmp(dot, ".sh")) snprintf(g_man.language, sizeof(g_man.language), "shell");
+            else snprintf(g_man.language, sizeof(g_man.language), "omniscript");
+        } else
+            snprintf(g_man.language, sizeof(g_man.language), "omniscript");
     }
-    oms_save(vm, &code, &ncode);
+    if (strcasecmp(g_man.language, "omniscript") == 0) {
+        if (oms_compile(vm, b, src, err, sizeof(err)) < 0) {
+            fprintf(stderr, "%s\n", err);
+            return 1;
+        }
+        oms_save(vm, &code, &ncode);
+    } else {
+        code = (unsigned char *)b;
+        ncode = n;
+    }
     manifest_text(&g_man, mtext, sizeof(mtext));
     if (out_path)
         snprintf(out, sizeof(out), "%s", out_path);
@@ -1928,7 +2008,10 @@ static int cmd_build(const char *src, const char *out_path, int install)
             g_build.icon_file[0] = '\0';
         }
     }
-    ob_chunk(&o, "CODE", code, ncode);
+    if (strcasecmp(g_man.language, "omniscript") == 0)
+        ob_chunk(&o, "CODE", code, ncode);
+    else
+        ob_chunk(&o, "SRC", (const void *)code, ncode);
     if (g_build.include[0]) {                           /* files it carries */
         char list[1024], *tok, *save = NULL;
         snprintf(list, sizeof(list), "%s", g_build.include);
@@ -2028,7 +2111,7 @@ static int cmd_info(const char *path)
     }
     app = omni_pkg_is(b, n);
     if ((app ? omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, &bin, &nbin,
-                          err, sizeof(err))
+                          NULL, NULL, err, sizeof(err))
              : omx_parse((unsigned char *)b, n, &g_man, &code, &ncode, err, sizeof(err))) < 0) {
         printf("%s: %s\n", path, err);
         free(b);
@@ -2078,7 +2161,7 @@ static int cmd_install(const char *path)
         return 1;
     }
     if (omni_parse((unsigned char *)b, n, &g_man, &code, &ncode, &bin, &nbin,
-                   err, sizeof(err)) < 0) {
+                   NULL, NULL, err, sizeof(err)) < 0) {
         fprintf(stderr, "omni: won't install %s: %s\n", path, err);
         free(b);
         return 1;
@@ -2192,8 +2275,9 @@ static void usage(void)
     fprintf(stderr,
         "omni: OmniOS's app runner\n"
         "  omni run FILE [ARGS]        run an app (.omni, .omx) or OmniScript source (.oms)\n"
-        "  omni build SRC.oms [-o OUT] [--install]\n"
-        "                              build an OmniOS app (SRC.omni), and add it to Start\n"
+        "  omni build SRC [-o OUT] [--lang L] [--install]\n"
+        "                              build an OmniOS app (SRC.omni); L = omniscript (default),\n"
+        "                              python, ruby, perl, shell (source embedded as SRC)\n"
         "  omni pack BIN -o OUT.omni --name NAME [--icon C] [--color #rrggbb]\n"
         "            [--version V] [--author A] [--description D] [--category C]\n"
         "            [--icon-image FILE.png] [--glass light|dark] [--permissions list]\n"
@@ -2219,15 +2303,17 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "run") && argc >= 3)
         return cmd_run(argv[2], argc - 2, argv + 2);
     if (!strcmp(argv[1], "build") && argc >= 3) {
-        const char *out = NULL;
+        const char *out = NULL, *lang = NULL;
         int i, install = 0;
         for (i = 3; i < argc; i++) {
             if (!strcmp(argv[i], "-o") && i + 1 < argc)
                 out = argv[++i];
             else if (!strcmp(argv[i], "--install"))
                 install = 1;
+            else if ((!strcmp(argv[i], "--lang") || !strcmp(argv[i], "--language")) && i + 1 < argc)
+                lang = argv[++i];
         }
-        return cmd_build(argv[2], out, install);
+        return cmd_build(argv[2], out, lang, install);
     }
     if (!strcmp(argv[1], "pack") && argc >= 3)
         return cmd_pack(argc, argv);

@@ -81,6 +81,7 @@ void omni_pkg_manifest(const char *text, size_t n, struct omni_pkg_info *m)
         KEY("name", name); KEY("version", version); KEY("author", author);
         KEY("description", description); KEY("icon", icon); KEY("color", color);
         KEY("glass", glass); KEY("category", category); KEY("source", source);
+        KEY("language", language);
 #undef KEY
         else if (!strcmp(line, "permissions")) {
             if (strstr(eq, "files")) m->perms |= OMNI_PERM_FILES;
