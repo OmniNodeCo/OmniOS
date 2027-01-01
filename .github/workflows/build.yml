@@ -24,7 +24,7 @@ on:
   pull_request:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   OMNIOS_JOBS: 4
@@ -146,6 +146,21 @@ jobs:
             src/musl/lib/libc.a
             src/busybox/busybox
           key: ${{ steps.keys.outputs.userspace }}
+
+      - name: Publish the App Store catalog and packages to the repo
+        # store/apps.json + store/<id>.omni are committed so the App Store
+        # can fetch them from raw.githubusercontent.com (no release artifacts)
+        run: |
+          python3 tools/make-store.py
+          git config user.name "OmniOS CI"
+          git config user.email "ci@omninos.local"
+          git add store/apps.json store/*.omni
+          if git diff --cached --quiet; then
+            echo "store unchanged"
+            exit 0
+          fi
+          git commit -m "Publish App Store catalog and packages"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
 
       - name: Assemble the root filesystem
         run: scripts/build.sh rootfs
