@@ -23,7 +23,7 @@ Layout produced:
                              ominit)
     /usr/share/omnios/apps   the apps that come with OmniOS (.omni, in Start)
     /etc/omnios-update.conf  where OmniOS Update finds new releases
-    /etc/omnios-store.conf   where the App Store finds its .omni packages
+    /etc/omnios-store.conf   where the App Store finds its catalog.json/packages
     /etc/passwd, /etc/group, /etc/shadow
     /etc/profile             interactive ash environment (Terminal)
     /etc/omnios-release      identity
@@ -267,8 +267,8 @@ def main():
       "url=https://github.com/%s/releases/latest/download/omnios-update.txt\n"
       % repo)
     w("etc/omnios-store.conf",
-      "# App Store: where the .omni packages are published with each release\n"
-      "url=https://github.com/%s/releases/latest/download\n" % repo)
+      "# App Store: catalog.json and packages in the repository's store/ folder\n"
+      "url=https://raw.githubusercontent.com/%s/dev/store\n" % repo)
     w("etc/fstab",
       "proc  /proc proc  defaults 0 0\n"
       "sysfs /sys sysfs defaults 0 0\n"

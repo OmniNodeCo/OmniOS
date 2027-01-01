@@ -150,6 +150,7 @@ jobs:
       - name: Publish the App Store catalog and packages to the repo
         # store/apps.json + store/<id>.omni are committed so the App Store
         # can fetch them from raw.githubusercontent.com (no release artifacts)
+        if: github.event_name == 'push' || github.event_name == 'repository_dispatch'
         run: |
           python3 tools/make-store.py
           git config user.name "OmniOS CI"
@@ -159,7 +160,7 @@ jobs:
             echo "store unchanged"
             exit 0
           fi
-          git commit -m "Publish App Store catalog and packages"
+          git commit -m "Publish App Store catalog and packages [skip ci]"
           git push origin "HEAD:${GITHUB_REF_NAME}"
 
       - name: Assemble the root filesystem
